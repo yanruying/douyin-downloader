@@ -9,6 +9,10 @@ const props = defineProps<{
   state: ModeState
 }>()
 
+const emit = defineEmits<{
+  openDetail: []
+}>()
+
 const visible = computed(() => showProgress(props.state))
 const percent = computed(() => progressPercent(props.state))
 const label = computed(() => progressLabel(props.state))
@@ -26,7 +30,12 @@ const showSpeed = computed(() => props.state.downloading)
 
 <template>
   <transition name="slide-up">
-    <footer v-if="visible" class="footer">
+    <footer
+      v-if="visible"
+      class="footer"
+      title="点击查看每个作品的下载进度"
+      @click="emit('openDetail')"
+    >
       <el-progress
         class="bar"
         :percentage="percent"
@@ -40,6 +49,10 @@ const showSpeed = computed(() => props.state.downloading)
         <el-divider direction="vertical" />
         <span class="speed mono">{{ speedText }}</span>
       </template>
+      <span class="detail-trigger">
+        <el-icon :size="13"><ArrowUp /></el-icon>
+        <span>详情</span>
+      </span>
     </footer>
   </transition>
 </template>
@@ -54,6 +67,28 @@ const showSpeed = computed(() => props.state.downloading)
   border-top: 1px solid #e4e7ed;
   background: #fff;
   flex: 0 0 40px;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 0.15s ease;
+}
+
+.footer:hover {
+  background: #f5f9ff;
+}
+
+.footer:hover .detail-trigger {
+  color: #409eff;
+}
+
+.detail-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 12px;
+  color: #909399;
+  white-space: nowrap;
+  padding-left: 2px;
+  transition: color 0.15s ease;
 }
 
 .bar {

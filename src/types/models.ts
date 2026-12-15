@@ -9,14 +9,23 @@ export type TaskKind = 'video' | 'image' | 'live'
 export interface TaskRow {
   id: string
   awemeId: string
+  /** 所属作者：批量获取时按它分目录，也用于界面提示 */
+  ownerNickname: string
+  ownerUniqueId: string
+  ownerSecUid: string
   date: string
   desc: string
   mix: string
   kind: TaskKind
   url: string
+  /** 可复用的作品页链接（带 video_id/file_id），导出直链用 */
+  playUrl: string
+  /** 软件内弹窗预览优先使用的地址（优先 H.264，防止无 HEVC 扩展时黑屏） */
+  previewUrl?: string
   ext: string
   isImage: boolean
   urlHash: string
+  dataSize?: number
 }
 
 /**
@@ -29,8 +38,24 @@ export interface UserEntry {
   secUid: string
 }
 
+/**
+ * 一个账号缓存的关注列表（后端 FollowingGroup）。
+ * 按 accountId 分开存：换账号后必须看到那个账号自己关注的人。
+ */
+export interface FollowingGroup {
+  accountId: string
+  /** 抓取时的账号昵称，账号被删掉后仍能显示来源 */
+  accountNickname: string
+  /** 上次更新的本地时间，空串表示没更新过 */
+  updatedAt: string
+  /** 服务端报的关注总数（含隐私不可见的人，仅作提示） */
+  total: number
+  users: UserEntry[]
+}
+
 export interface Settings {
   path: string
+  /** 当前账号的 cookie 镜像。前端不再需要它，留着是为了与后端结构对齐。 */
   cookie: string
   useMixFolder: boolean
   includeDateInFilename: boolean
@@ -38,11 +63,27 @@ export interface Settings {
   addTitleWhenExportUrls: boolean
   threads: number
   users: UserEntry[]
+  /** 各账号关注列表缓存，按 accountId 分组 */
+  following: FollowingGroup[]
   nickname: string
   uniqueId: string
   avatarUrl: string
   secUid: string
   closeToTray: boolean
+}
+
+/**
+ * 一个已登录账号（后端 AccountView，**不含 cookie**）。
+ * cookie 全程只在 Rust 进程内流转，前端只拿到展示需要的字段。
+ */
+export interface AccountView {
+  id: string
+  nickname: string
+  uniqueId: string
+  avatarUrl: string
+  secUid: string
+  status: CookieStatus
+  active: boolean
 }
 
 export interface ProfileInfo {
@@ -88,10 +129,36 @@ export interface DownloadSummary {
   mode: string
   ok: number
   skipped: number
+  reused?: number
   failed: number
   stopped: boolean
   /** 失败明细：[作品描述, 失败原因] */
   failures: [string, string][]
+}
+
+export type DownloadItemStatus =
+  | 'pending'
+  | 'downloading'
+  | 'done'
+  | 'reused'
+  | 'skipped'
+  | 'failed'
+  | 'stopped'
+
+export interface DownloadItemProgress {
+  id: string
+  desc: string
+  kind: TaskKind
+  status: DownloadItemStatus
+  downloaded: number
+  total: number
+  error: string
+}
+
+export interface DownloadItemsEvent {
+  mode: string
+  reset: boolean
+  items: DownloadItemProgress[]
 }
 
 /** 抓取开始后、分页之前推送的用户名 */
@@ -105,9 +172,47 @@ export interface ExportResult {
   path: string
 }
 
+export type DownloadedCategory = 'post' | 'like' | 'collect'
+
+export interface DownloadedAuthor {
+  name: string
+  displayName: string
+  category: DownloadedCategory
+  count: number
+  bytes: number
+  path: string
+  latestMs: number
+}
+
+export interface DownloadedFile {
+  path: string
+  relPath: string
+  title: string
+  fileName: string
+  author: string
+  authorDisplay: string
+  category: DownloadedCategory
+  mix: string
+  date: string
+  kind: TaskKind
+  ext: string
+  size: number
+  modifiedMs: number
+}
+
+export interface DownloadedLibrary {
+  root: string
+  thumbBaseUrl: string
+  totalFiles: number
+  totalBytes: number
+  authors: DownloadedAuthor[]
+  files: DownloadedFile[]
+}
+
 export interface CookieState {
   status: CookieStatus
   profile: ProfileInfo
+  accounts: AccountView[]
 }
 
 export interface LoginResult {
@@ -142,6 +247,7 @@ export interface ModeState {
   lastDownload: DownloadSummary | null
   url: string
   stats: AwemeStat[]
+  downloadItems: DownloadItemProgress[]
 }
 
 export interface InitPayload {
@@ -152,6 +258,7 @@ export interface InitPayload {
   cookieStatus: CookieStatus
   profile: ProfileInfo
   modes: ModeState[]
+  accounts: AccountView[]
 }
 
 export interface StartAck {
@@ -190,9 +297,9 @@ export const MODE_LABEL: Record<FetchMode, string> = {
 /** 每个模式的输入提示 */
 export const MODE_HINT: Record<FetchMode, string> = {
   single: '粘贴作品链接（支持 v.douyin.com 短链、/video/、/note/）',
-  post: '粘贴主页链接；留空则获取我自己的主页作品',
-  favorite: '粘贴主页链接；留空则获取我自己点赞的作品',
-  collect: '只能获取到当前登录账号的收藏作品',
+  post: '粘贴主页链接；留空则获取当前账号的主页作品',
+  favorite: '粘贴主页链接；留空则获取当前账号点赞的作品',
+  collect: '抓取当前账号的收藏作品',
 }
 
 /** 该模式是否支持「留空即抓自己」 */
@@ -241,5 +348,6 @@ export function emptyModeState(mode: FetchMode): ModeState {
     lastDownload: null,
     url: '',
     stats: [],
+    downloadItems: [],
   }
 }

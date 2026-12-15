@@ -69,9 +69,11 @@ date: "2025-01-01".into(),
         kind: "video".into(),
         url,
         play_url: String::new(),
+        preview_url: String::new(),
         ext: ".mp4".into(),
         is_image: false,
         url_hash: format!("h{i}"),
+        data_size: 0,
     }
 }
 

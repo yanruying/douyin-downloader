@@ -3,8 +3,8 @@
 //! 默认 `#[ignore]`（需要网络 + 有效 cookie），手动运行：
 //!   cargo test --test douyin_live -- --ignored --nocapture
 //!
-//! 目的：验证 a_bogus 签名能被服务端接受 —— 这一点无法用单元测试覆盖。
-//! 签名算法已由 `golden_abogus` 对拍确认；本测试确认服务端同样认可。
+//! 目的：验证「a_bogus 签名能被抖音接受」这一唯一无法用单元测试覆盖的点。
+//! 签名算法已与 Python 版逐字节一致；本测试确认服务端也认可。
 
 use douyin_downloader_lib::douyin::DouyinClient;
 use douyin_downloader_lib::models::FetchMode;

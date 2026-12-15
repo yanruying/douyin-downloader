@@ -22,7 +22,7 @@ import {
   resetMode,
   settings,
 } from '@/stores/app'
-import type { FetchMode, LogEvent, UserEntry } from '@/types/models'
+import type { FetchMode, LogEvent, TaskRow, UserEntry } from '@/types/models'
 import {
   MODE_ALLOW_SELF,
   MODE_HINT,
@@ -34,13 +34,23 @@ import UrlBar from '@/components/UrlBar.vue'
 import ActionBar from '@/components/ActionBar.vue'
 import TaskTable from '@/components/TaskTable.vue'
 import ProgressBar from '@/components/ProgressBar.vue'
+import DownloadDrawer from '@/components/DownloadDrawer.vue'
+import PreviewDialog from '@/components/PreviewDialog.vue'
 import ContextMenu from '@/components/ContextMenu.vue'
 import UserListDrawer from '@/components/UserListDrawer.vue'
 
 const route = useRoute()
 
 const selectedIds = ref<string[]>([])
+const searchQuery = ref('')
+const visibleCount = ref(0)
 const usersVisible = ref(false)
+const detailVisible = ref(false)
+const previewVisible = ref(false)
+const previewRows = ref<TaskRow[]>([])
+const previewIndex = ref(0)
+const contextRow = ref<TaskRow | null>(null)
+const stopping = ref(false)
 const logs = ref<{ level: string; text: string; at: string }[]>([])
 const logVisible = ref(false)
 const tableRef = ref<InstanceType<typeof TaskTable>>()
@@ -66,11 +76,20 @@ const url = computed({
   set: (v: string) => patchMode(mode.value, { url: v }),
 })
 
-// 换模式时重置选择与日志（各页面互不干扰）
+// 下载结束后复位「正在停止」按钮状态
+watch(downloading, (v) => {
+  if (!v) stopping.value = false
+})
+
+// 换模式时重置选择、筛选与日志（各页面互不干扰）
 watch(
   mode,
   () => {
     selectedIds.value = []
+    searchQuery.value = ''
+    detailVisible.value = false
+    previewVisible.value = false
+    contextRow.value = null
     logs.value = []
   },
   { immediate: true },
@@ -139,16 +158,13 @@ onMounted(async () => {
       const m = (d.mode || mode.value) as FetchMode
       patchMode(m, { downloading: false, lastDownload: d })
       if (m !== mode.value) return
+      const reusePart = d.reused ? `（复用 ${d.reused}）` : ''
       if (d.stopped) {
-        ElMessage.info(`已停止：成功 ${d.ok}，跳过 ${d.skipped}，失败 ${d.failed}`)
+        ElMessage.info(`已停止：成功 ${d.ok}${reusePart}，跳过 ${d.skipped}，失败 ${d.failed}`)
       } else if (d.failed > 0) {
-        ElMessage.warning(`完成：成功 ${d.ok}，跳过 ${d.skipped}，失败 ${d.failed}`)
+        ElMessage.warning(`完成：成功 ${d.ok}${reusePart}，跳过 ${d.skipped}，失败 ${d.failed}`)
       } else {
-        ElMessage.success(`下载完成：成功 ${d.ok}，跳过 ${d.skipped}`)
-      }
-      // 失败明细也进日志面板，方便复制排查
-      for (const [desc, reason] of d.failures ?? []) {
-        pushLog({ level: 'error', text: `失败：${desc} —— ${reason}` })
+        ElMessage.success(`下载完成：成功 ${d.ok}${reusePart}，跳过 ${d.skipped}`)
       }
     }),
   )
@@ -180,6 +196,7 @@ async function doFetch() {
     return
   }
   logs.value = []
+  searchQuery.value = ''
   resetMode(mode.value)
   selectedIds.value = []
   try {
@@ -216,17 +233,30 @@ async function doDownload() {
 }
 
 async function doStopDownload() {
+  if (stopping.value) return
+  stopping.value = true
   await api.stopDownload(mode.value).catch(() => {})
-  ElMessage.info('已请求停止下载，正在收尾')
+  ElMessage.info('正在停止下载…')
+}
+
+/**
+ * 导出后的提示框。
+ *
+ * 两个导出都是「写一个文件」，所以按钮统一是「打开文件夹」：打开文件所在目录
+ * （能选中文件时一并选中），而不是直接打开文件。Excel 直接打开会拉起
+ * Excel/WPS 进程，直链文本直接打开会弹出「选择打开方式」，都不是用户想要的。
+ */
+function alertExported(title: string, path: string) {
+  ElMessageBox.alert(path, title, {
+    confirmButtonText: '打开文件夹',
+    callback: () => api.revealPath(path).catch(() => {}),
+  })
 }
 
 async function doExportUrls() {
   try {
     const r = await api.exportUrls(mode.value)
-    ElMessageBox.alert(r.path, '直链已导出', {
-      confirmButtonText: '打开目录',
-      callback: () => api.revealPath(r.path).catch(() => {}),
-    })
+    alertExported('直链已导出', r.path)
   } catch (e) {
     ElMessage.error((e as Error).message)
   }
@@ -235,10 +265,60 @@ async function doExportUrls() {
 async function doExportExcel() {
   try {
     const r = await api.exportExcel(mode.value)
-    ElMessageBox.alert(r.path, 'Excel 已导出', {
-      confirmButtonText: '打开文件',
-      callback: () => api.openPath(r.path).catch(() => {}),
-    })
+    alertExported('Excel 已导出', r.path)
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  }
+}
+
+/**
+ * 双击作品：在浏览器里打开作品页。
+ *
+ * 为什么不直接打开视频直链：url_list 里那三条是**同一个文件**的三个 CDN 节点
+ * （路径、码率都相同，只是域名不同），并不构成「分辨率不同」。而 CDN 节点带
+ * 防盗链——不开 Referer 直接打开会被 403，其中 `v26-web.douyinvod.com` 与
+ * `/aweme/v1/play/`（它会 302 到 v26-web）在浏览器里裸开都是 403。程序没法
+ * 替系统浏览器加 Referer，所以预览走作品页：恒 200，且带播放器、评论、合集。
+ * 直链仍然用于下载与导出，那两处是自己发请求，可以带 Referer。
+ */
+/**
+ * 双击作品：用系统浏览器直接播放视频。
+ *
+ * 优先用 `row.playUrl`（`/aweme/v1/play/?video_id=…&file_id=…` 形态）。
+ * 这个地址会 302 到带签名的 CDN 地址，跳转后的目标允许无 Referer 访问，
+ * 浏览器从地址栏打开就能播；而 url_list 里的裸 CDN 地址是另一套节点，
+ * 其中 `-web` 那类有 Referer 防盗链，浏览器裸开必然 403。
+ *
+ * `row.url` 作为后备（部分作品没有 play 形态）；图集两者都没有，退回作品页。
+ * 带 `probe` 让后端在打开前验一次可达性，异常时可以自动换节点。
+ */
+/**
+ * 双击或右键「预览作品」：在软件内居中弹窗直接播放/查看，不跳外部浏览器。
+ * 列表顺序与当前表格筛选结果保持一致，方便按左右键连续切换。
+ */
+function doPreview(row: TaskRow) {
+  const list = tableRef.value?.getVisibleRows() ?? tasks.value
+  const idx = list.findIndex((r) => r.id === row.id)
+  if (idx >= 0) {
+    previewRows.value = list
+    previewIndex.value = idx
+  } else {
+    previewRows.value = [row]
+    previewIndex.value = 0
+  }
+  previewVisible.value = true
+}
+
+/** 兜底动作：在系统浏览器打开（弹窗右上角与右键菜单均提供）。 */
+async function doOpenInBrowser(row: TaskRow) {
+  const page = row.awemeId ? `https://www.douyin.com/video/${row.awemeId}` : ''
+  const link = row.playUrl || row.url || page
+  if (!link) {
+    ElMessage.warning('这条作品没有可用的链接')
+    return
+  }
+  try {
+    await api.openExternal(link, !row.playUrl && !!row.url, page)
   } catch (e) {
     ElMessage.error((e as Error).message)
   }
@@ -248,6 +328,7 @@ async function doClear() {
   try {
     await ElMessageBox.confirm('确定清空当前列表？', '确认', { type: 'warning' })
     await api.clearTasks(mode.value)
+    searchQuery.value = ''
     resetMode(mode.value)
     selectedIds.value = []
   } catch {
@@ -273,6 +354,7 @@ async function onUsersChanged(list: UserEntry[]) {
  * 清空列表并置 fetching=true，使「停止获取」按钮可用。
  */
 async function onBatchStarted() {
+  searchQuery.value = ''
   resetMode(mode.value)
   selectedIds.value = []
   logs.value = []
@@ -309,9 +391,14 @@ const lastLog = computed(() => logs.value[logs.value.length - 1])
  * 若还没拿到（极短的请求），退回显示上次的结果昵称。
  */
 const userLabel = computed(() => summary.value.nickname || '')
-const countLabel = computed(() =>
-  summary.value.count ? `共 ${summary.value.count} 个作品` : '',
-)
+const countLabel = computed(() => {
+  const total = summary.value.count || tasks.value.length
+  if (!total) return ''
+  if (tasks.value.length > 0 && visibleCount.value < tasks.value.length) {
+    return `筛选 ${visibleCount.value} / 共 ${total} 个作品`
+  }
+  return `共 ${total} 个作品`
+})
 </script>
 
 <template>
@@ -320,15 +407,17 @@ const countLabel = computed(() =>
       v-model:url="url"
       :mode="mode"
       :fetching="fetching"
-      :locked="locked && !downloading"
+      :locked="locked"
       @fetch="doFetch"
       @stop="doStopFetch"
       @open-users="openUsers"
     />
 
     <ActionBar
+      v-model:search="searchQuery"
       :has-tasks="hasTasks"
       :downloading="downloading"
+      :stopping="stopping"
       :fetching="fetching"
       :selected-count="selectedIds.length"
       :locked="locked && !downloading"
@@ -344,8 +433,12 @@ const countLabel = computed(() =>
     <TaskTable
       ref="tableRef"
       :rows="tasks"
+      :search="searchQuery"
       :disabled="downloading"
       @update:selected="(ids) => (selectedIds = ids)"
+      @update:visible-count="(n) => (visibleCount = n)"
+      @preview="doPreview"
+      @row-contextmenu="(row) => (contextRow = row)"
     />
 
     <!-- 状态行：抓取中显示进度，空闲时显示最后一条日志 -->
@@ -370,12 +463,24 @@ const countLabel = computed(() =>
       </span>
     </div>
 
-    <ProgressBar :state="st" />
+    <ProgressBar :state="st" @open-detail="detailVisible = true" />
+
+    <DownloadDrawer v-model:visible="detailVisible" :state="st" />
+
+    <PreviewDialog
+      v-model:visible="previewVisible"
+      v-model:index="previewIndex"
+      :rows="previewRows"
+      @open-browser="doOpenInBrowser"
+    />
 
     <!-- 作品列表页专属右键菜单；其它页面由组件内部判断后不替换默认行为 -->
     <ContextMenu
       :enabled="true"
       :disabled="!hasTasks || downloading"
+      :row="contextRow"
+      @preview="doPreview"
+      @open-browser="doOpenInBrowser"
       @clear="doClear"
       @select-all="tableRef?.selectAll()"
       @invert="tableRef?.invert()"

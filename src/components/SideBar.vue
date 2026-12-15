@@ -1,15 +1,16 @@
 <script setup lang="ts">
-// 侧栏：登录入口（未登录=按钮，已登录=头像）+ 六个导航项。
+// 侧栏：账号入口（未登录=按钮，已登录=头像 + 账号切换浮层）+ 六个导航项。
 // 下载期间禁止切换页面。
 
-import { computed, type Component } from 'vue'
+import { computed, ref, watch, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
+  accounts,
+  activeAccount,
   anyDownloading,
   anyFetching,
   cookieStatus,
-  displayName,
   isLoggedIn,
   profile,
 } from '@/stores/app'
@@ -23,6 +24,8 @@ const router = useRouter()
 const emit = defineEmits<{
   login: []
   logout: []
+  'switch-account': [id: string]
+  'remove-account': [id: string]
 }>()
 
 const activePath = computed(() => route.path)
@@ -45,6 +48,7 @@ const modeItems: { mode: FetchMode; label: string; icon: NavIcon }[] = [
 ]
 
 const pageItems = [
+  { path: '/downloaded', label: '已下载', icon: 'FolderChecked' },
   { path: '/settings', label: '设置', icon: 'Setting' },
   { path: '/about', label: '关于', icon: 'InfoFilled' },
 ]
@@ -72,23 +76,110 @@ function goPage(p: string) {
   router.push(p)
 }
 
-const avatarFailed = computed(() => !profile.value.avatarUrl)
-const avatarBroken = computed(() => false)
+const accountPanelVisible = ref(false)
+
+const activeAvatar = computed(
+  () => activeAccount.value?.avatarUrl || profile.value.avatarUrl,
+)
+
+/** 图片加载失败时退回首字占位，避免头像位置出现破图 */
+const avatarBroken = ref(false)
+watch(activeAvatar, () => (avatarBroken.value = false))
+
+const avatarLetter = computed(() =>
+  (activeAccount.value?.nickname || profile.value.nickname || '?').slice(0, 1),
+)
+
+function statusText(s: string): string {
+  if (s === 'ok') return '可用'
+  if (s === 'expired') return '已过期'
+  return '未登录'
+}
+
+function pickAccount(id: string, active: boolean) {
+  if (active) {
+    accountPanelVisible.value = false
+    return
+  }
+  emit('switch-account', id)
+}
+
+function addAccount() {
+  accountPanelVisible.value = false
+  emit('login')
+}
+
+function removeAccount(id: string) {
+  emit('remove-account', id)
+}
+
+function logout() {
+  accountPanelVisible.value = false
+  emit('logout')
+}
 </script>
 
 <template>
   <aside class="sidebar">
     <div class="auth">
-      <el-tooltip
-        v-if="isLoggedIn && !avatarFailed && !avatarBroken"
-        :content="`${displayName}｜点击退出登录`"
-        placement="right"
+      <el-popover
+        v-if="isLoggedIn"
+        v-model:visible="accountPanelVisible"
+        placement="right-start"
+        :width="244"
+        trigger="click"
+        popper-class="account-popper"
       >
-        <button class="avatar-btn" @click="emit('logout')">
-          <img :src="profile.avatarUrl" alt="" class="avatar" />
-          <span class="badge" />
-        </button>
-      </el-tooltip>
+        <template #reference>
+          <button class="avatar-btn">
+            <img
+              v-if="activeAvatar && !avatarBroken"
+              :src="activeAvatar"
+              alt=""
+              class="avatar"
+              @error="avatarBroken = true"
+            />
+            <span v-else class="avatar placeholder">{{ avatarLetter }}</span>
+            <span class="badge" />
+            <span v-if="accounts.length > 1" class="count">{{ accounts.length }}</span>
+          </button>
+        </template>
+
+        <div class="panel">
+          <div class="panel-title">已登录账号</div>
+          <div class="account-list">
+            <div
+              v-for="a in accounts"
+              :key="a.id"
+              class="account-row"
+              :class="{ active: a.active, dead: a.status !== 'ok' }"
+              @click="pickAccount(a.id, a.active)"
+            >
+              <img v-if="a.avatarUrl" :src="a.avatarUrl" alt="" class="row-avatar" />
+              <span v-else class="row-avatar placeholder">
+                {{ (a.nickname || '?').slice(0, 1) }}
+              </span>
+              <div class="row-main">
+                <div class="row-name">{{ a.nickname || a.uniqueId || '未命名账号' }}</div>
+                <div class="row-status">{{ statusText(a.status) }}</div>
+              </div>
+              <span v-if="a.active" class="row-flag">当前</span>
+              <button
+                v-else
+                class="row-del"
+                title="删除该账号"
+                @click.stop="removeAccount(a.id)"
+              >
+                ×
+              </button>
+            </div>
+          </div>
+          <div class="panel-actions">
+            <button class="panel-btn" @click="addAccount">+ 添加账号</button>
+            <button class="panel-btn danger" @click="logout">退出登录</button>
+          </div>
+        </div>
+      </el-popover>
 
       <el-tooltip
         v-else-if="cookieStatus === 'expired'"
@@ -221,6 +312,18 @@ const avatarBroken = computed(() => false)
   transform: scale(1.06);
 }
 
+/* 首字占位：账号没设头像或图片加载失败时用，尺寸与真头像一致 */
+.avatar.placeholder {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  font-weight: 600;
+  color: #409eff;
+  background: #ecf5ff;
+  line-height: 1;
+}
+
 .badge {
   position: absolute;
   right: 0;
@@ -230,6 +333,161 @@ const avatarBroken = computed(() => false)
   border-radius: 50%;
   background: #67c23a;
   border: 2px solid #fff;
+}
+
+/* 账号数徽标：只在登录了多个账号时出现，提示这里有可切换的列表 */
+.count {
+  position: absolute;
+  right: -4px;
+  top: -4px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: #409eff;
+  color: #fff;
+  font-size: 10px;
+  line-height: 16px;
+  text-align: center;
+  border: 1.5px solid #fff;
+}
+
+/* 账号浮层：popper 被 teleport 到 body，scoped 的 :deep 拿不到它，必须用 :global */
+:global(.account-popper) {
+  padding: 8px;
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.panel-title {
+  font-size: 12px;
+  color: #909399;
+  padding: 0 2px;
+}
+
+.account-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.account-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.12s;
+}
+
+.account-row:hover {
+  background: #f5f7fa;
+}
+
+.account-row.active {
+  background: #ecf5ff;
+  cursor: default;
+}
+
+.account-row.dead {
+  opacity: 0.55;
+}
+
+.row-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex: none;
+  background: #f0f2f5;
+}
+
+.row-avatar.placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  color: #909399;
+}
+
+.row-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.row-name {
+  font-size: 12px;
+  color: #303133;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.row-status {
+  font-size: 11px;
+  color: #909399;
+}
+
+.row-flag {
+  font-size: 11px;
+  color: #409eff;
+  flex: none;
+}
+
+.row-del {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: none;
+  color: #c0c4cc;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.row-del:hover {
+  background: #fef0f0;
+  color: #f56c6c;
+}
+
+.panel-actions {
+  display: flex;
+  gap: 6px;
+  border-top: 1px solid #f0f2f5;
+  padding-top: 8px;
+}
+
+.panel-btn {
+  flex: 1;
+  padding: 5px 0;
+  border: 1px solid #dcdfe6;
+  border-radius: 6px;
+  background: #fff;
+  color: #606266;
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.12s;
+  font-family: inherit;
+}
+
+.panel-btn:hover {
+  border-color: #409eff;
+  color: #409eff;
+}
+
+.panel-btn.danger:hover {
+  border-color: #f56c6c;
+  color: #f56c6c;
 }
 
 .sep {

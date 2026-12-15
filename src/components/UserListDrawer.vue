@@ -1,14 +1,19 @@
 <script setup lang="ts">
-// 用户列表抽屉。
+// 用户抽屉：两个标签页。
 //
-// 条目仅保存 { username, secUid }，界面只展示用户名。
-// 批量获取由后端 batch_fetch 命令串行处理。
+//   历史记录 —— 手动添加 / 抓取过的作者，存在 settings.users 里，最多 50 条。
+//   关注列表 —— 当前登录账号关注的人，由后端按账号缓存，可整体刷新。
+//
+// 两页共用同一张表格的交互（勾选、双击开主页、批量获取），差异集中在：
+//   - 历史记录有「添加用户」与「删除」，关注列表只有「更新列表」；
+//   - 从关注列表发起的批量获取不写回历史记录（remember: false）。
 
 import { computed, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { FetchMode, UserEntry } from '@/types/models'
 import { api } from '@/api/ipc'
 import { extractLink } from '@/utils/link'
+import { activeAccount, followingUsers, settings } from '@/stores/app'
 
 const props = defineProps<{
   users: UserEntry[]
@@ -25,6 +30,9 @@ const emit = defineEmits<{
   'fetch-one': [link: string]
 }>()
 
+type Tab = 'history' | 'following'
+const tab = ref<Tab>('history')
+
 const list = ref<UserEntry[]>([])
 const checked = ref<UserEntry[]>([])
 const name = ref('')
@@ -32,6 +40,7 @@ const linkInput = ref('')
 const batchRunning = ref(false)
 const adding = ref(false)
 const refreshing = ref(false)
+const updating = ref(false)
 
 watch(
   () => props.users,
@@ -40,6 +49,20 @@ watch(
   },
   { immediate: true, deep: true },
 )
+
+// 关注列表来自后端缓存（store 里已按当前账号过滤），这里只做浅拷贝供表格用
+const followingList = ref<UserEntry[]>([])
+watch(
+  followingUsers,
+  (v) => {
+    followingList.value = v.map((u) => ({ ...u }))
+    checked.value = []
+  },
+  { immediate: true, deep: true },
+)
+
+/** 当前页显示的行 */
+const rows = computed(() => (tab.value === 'history' ? list.value : followingList.value))
 
 const canBatch = computed(
   () => checked.value.length > 0 && !props.fetching && !batchRunning.value,
@@ -160,13 +183,45 @@ async function removeUser(idx: number) {
   }
 }
 
+/**
+ * 更新关注列表：后端按当前登录账号抓一遍，整体覆盖本地缓存。
+ *
+ * 是「覆盖」不是「合并」——取消关注的人必须消失，
+ * 所以不能用本地列表去补差集。
+ */
+async function updateFollowing() {
+  if (!activeAccount.value) {
+    ElMessage.warning('请先登录抖音账号')
+    return
+  }
+  updating.value = true
+  try {
+    const g = await api.refreshFollowing()
+    followingList.value = g.users.map((u) => ({ ...u }))
+    checked.value = []
+    // 关注列表缓存存在 settings 里，重新拉一次让 store 与后端一致
+    const s = await api.getSettings().catch(() => null)
+    if (s) settings.value = s
+    if (g.users.length) {
+      ElMessage.success(`关注列表已更新：${g.users.length} 个`)
+    } else {
+      ElMessage.info('该账号没有关注任何人，或列表不公开')
+    }
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  } finally {
+    updating.value = false
+  }
+}
+
 /** 批量获取：交给后端串行抓取，结果合并到当前页面 */
 async function batchFetch() {
   if (!canBatch.value) return
   const urls = checked.value.map((u) => `https://www.douyin.com/user/${u.secUid}`)
   batchRunning.value = true
   try {
-    await api.batchFetch(urls, props.mode)
+    // 关注列表里的人不进历史记录：本来就在关注列表里，重复一份没有意义
+    await api.batchFetch(urls, props.mode, tab.value === 'history')
     ElMessage.success(`已开始批量获取 ${urls.length} 个用户`)
     emit('fetched')
     visible.value = false
@@ -182,12 +237,31 @@ function fetchOne(u: UserEntry) {
   emit('fetch-one', `https://www.douyin.com/user/${u.secUid}`)
 }
 
+/** 双击行：在系统浏览器里打开该用户主页 */
+async function openHome(u: UserEntry) {
+  if (!u.secUid) return
+  try {
+    await api.openExternal(`https://www.douyin.com/user/${u.secUid}`)
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  }
+}
+
+function onTabChange() {
+  checked.value = []
+}
+
 defineExpose({ fetchOne })
 </script>
 
 <template>
-  <el-drawer v-model="visible" title="用户列表" size="460px">
-    <div class="add-row">
+  <el-drawer v-model="visible" title="用户" size="460px">
+    <el-tabs v-model="tab" class="user-tabs" @tab-change="onTabChange">
+      <el-tab-pane label="历史记录" name="history" />
+      <el-tab-pane label="关注列表" name="following" />
+    </el-tabs>
+
+    <div v-if="tab === 'history'" class="add-row">
       <el-input v-model="name" placeholder="备注（可选）" class="name-input" />
       <el-input
         v-model="linkInput"
@@ -198,13 +272,20 @@ defineExpose({ fetchOne })
       <el-button type="primary" :loading="adding" @click="addUser">添加</el-button>
     </div>
 
+    <div v-else class="hint-row">
+      <span class="text-muted">
+        {{ activeAccount ? `${activeAccount.nickname || '当前账号'} 关注的人` : '未登录' }}
+      </span>
+    </div>
+
     <el-table
-      v-if="list.length"
+      v-if="rows.length"
       class="user-table"
-      :data="list"
+      :data="rows"
       border
-      height="calc(100vh - 250px)"
-      @selection-change="(rows: UserEntry[]) => (checked = rows)"
+      height="calc(100vh - 280px)"
+      @selection-change="(v: UserEntry[]) => (checked = v)"
+      @row-dblclick="openHome"
     >
       <el-table-column type="selection" width="46" />
       <el-table-column prop="username" label="用户名" min-width="180" show-overflow-tooltip />
@@ -213,23 +294,45 @@ defineExpose({ fetchOne })
           <el-button link type="primary" :disabled="fetching" @click="fetchOne(row)">
             获取
           </el-button>
-          <el-button link type="danger" @click="removeUser($index)">删除</el-button>
+          <el-button
+            v-if="tab === 'history'"
+            link
+            type="danger"
+            @click="removeUser($index)"
+          >
+            删除
+          </el-button>
         </template>
       </el-table-column>
     </el-table>
 
-    <el-empty v-else description="还没有保存的用户" :image-size="80" />
+    <el-empty
+      v-else
+      :description="
+        tab === 'history' ? '还没有保存的用户' : '还没有关注列表，点下方「更新列表」获取'
+      "
+      :image-size="80"
+    />
 
     <template #footer>
       <div class="footer">
-        <span class="text-muted">共 {{ list.length }} 个</span>
+        <span class="text-muted">共 {{ rows.length }} 个</span>
         <div class="spacer" />
         <el-button
+          v-if="tab === 'history'"
           :disabled="!list.length || refreshing"
           :loading="refreshing"
           @click="refreshAllNames"
         >
           刷新昵称
+        </el-button>
+        <el-button
+          v-else
+          :disabled="updating || fetching"
+          :loading="updating"
+          @click="updateFollowing"
+        >
+          更新列表
         </el-button>
         <el-button :disabled="!canBatch" type="primary" @click="batchFetch">
           批量获取{{ checked.length ? ` (${checked.length})` : '' }}
@@ -287,6 +390,19 @@ defineExpose({ fetchOne })
   flex: 1;
 }
 
+.user-tabs {
+  margin-bottom: 4px;
+}
+
+.user-tabs :deep(.el-tabs__header) {
+  margin-bottom: 10px;
+}
+
+.hint-row {
+  margin-bottom: 10px;
+  line-height: 26px;
+}
+
 .footer {
   display: flex;
   align-items: center;
@@ -294,5 +410,10 @@ defineExpose({ fetchOne })
 
 .spacer {
   flex: 1;
+}
+
+.text-muted {
+  color: #909399;
+  font-size: 13px;
 }
 </style>

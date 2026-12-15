@@ -10,19 +10,26 @@ import { onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '@/api/ipc'
 import {
+  onAccounts,
   onCloseRequest,
   onCookieStatus,
   onDownloadDone,
+  onDownloadItems,
   onFetchPage,
   onFetchDone,
+  onFollowing,
   onLog,
   onProfile,
   onProgress,
   onSpeed,
 } from '@/api/events'
 import {
+  accounts,
+  activeAccount,
   anyDownloading,
   appendTasks,
+  applyAccounts,
+  applyDownloadItems,
   applyRuntime,
   cookieStatus,
   globalSpeed,
@@ -32,6 +39,7 @@ import {
   settings,
 } from '@/stores/app'
 import type { CloseRequest, CookieStatus, DownloadSummary, FetchMode, LogEvent, ProfileInfo } from '@/types/models'
+import { blockContextMenu } from '@/utils/contextmenu'
 import SideBar from '@/components/SideBar.vue'
 import CookieDialog from '@/components/CookieDialog.vue'
 import CloseDialog from '@/components/CloseDialog.vue'
@@ -40,6 +48,20 @@ const loginVisible = ref(false)
 const unlisteners: Array<() => void> = []
 /** 正在退出：忽略后续关闭事件 */
 const quitting = ref(false)
+
+/**
+ * 全局禁用 WebView 默认右键菜单。
+ *
+ * 桌面应用里「后退 / 刷新 / 另存为 / 检查」都没有意义，而且会挡住自绘菜单。
+ * 必须挂在最外层：作品列表页的 ContextMenu 只在那个页面存在，设置页、
+ * 关于页没有人拦就还是系统菜单。
+ *
+ * 输入框、文本域、可编辑区和 `.selectable` 一律放行 —— 没有系统菜单就没法粘贴、
+ * 全选路径，那些地方保留是有必要的。
+ */
+function onGlobalContextMenu(e: MouseEvent) {
+  if (blockContextMenu(e.target as HTMLElement | null)) e.preventDefault()
+}
 
 async function boot() {
   const init = await api.initApp().catch((e) => {
@@ -51,16 +73,19 @@ async function boot() {
   cookieStatus.value = init.cookieStatus
   profile.value = init.profile
   applyRuntime(init.modes)
+  applyAccounts(init.accounts)
   if (init.legacyImported) ElMessage.success('已从旧版配置导入')
   if (init.cookieStatus === 'expired') ElMessage.warning('Cookie 已过期，请重新登录')
 }
 
 onMounted(async () => {
+  window.addEventListener('contextmenu', onGlobalContextMenu)
   await boot()
 
   unlisteners.push(await onSpeed((s) => (globalSpeed.value = s.bytesPerSec)))
   unlisteners.push(await onCookieStatus((s: CookieStatus) => (cookieStatus.value = s)))
   unlisteners.push(await onProfile((p: ProfileInfo) => (profile.value = p)))
+  unlisteners.push(await onAccounts((list) => applyAccounts(list)))
 
   // 这些事件全局都要更新 store，页面组件只负责展示自己那一份
   unlisteners.push(await onFetchPage((p) => appendTasks(p.mode as FetchMode, p.tasks)))
@@ -82,23 +107,37 @@ onMounted(async () => {
       if (modes.value[m]) patchMode(m, { downloading: false, lastDownload: d })
     }),
   )
+  unlisteners.push(await onDownloadItems((ev) => applyDownloadItems(ev)))
   unlisteners.push(await onLog((e: LogEvent) => void e))
+
+  // 关注列表更新后 settings 里的缓存变了，其它地方（侧栏、设置页）也要看到
+  unlisteners.push(
+    await onFollowing(() => {
+      api.getSettings().then((s) => (settings.value = s)).catch(() => {})
+    }),
+  )
 
   unlisteners.push(await onCloseRequest(handleCloseRequest))
 
-  // 定时复查 Cookie：过期时头像自动变回登录按钮
+  // 定时复查 Cookie：过期时头像自动变回登录按钮。
+  // 按账号数量判断而不是 settings.cookie —— 多账号时当前那条失效
+  // 不代表其它账号也失效，仍需整体复查一遍。
   const timer = window.setInterval(async () => {
-    if (!settings.value?.cookie) return
+    if (!accounts.value.length) return
     const s = await api.checkCookie().catch(() => null)
     if (s) {
       cookieStatus.value = s.status
       profile.value = s.profile
+      applyAccounts(s.accounts)
     }
   }, 10 * 60 * 1000)
   onUnmounted(() => window.clearInterval(timer))
 })
 
-onUnmounted(() => unlisteners.forEach((fn) => fn()))
+onUnmounted(() => {
+  window.removeEventListener('contextmenu', onGlobalContextMenu)
+  unlisteners.forEach((fn) => fn())
+})
 
 const closeVisible = ref(false)
 const closeBusy = ref(false)
@@ -159,7 +198,53 @@ function onLoginSaved() {
   api.checkCookie().then((s) => {
     cookieStatus.value = s.status
     profile.value = s.profile
+    applyAccounts(s.accounts)
   })
+}
+
+/** 切换当前账号：后端重启抓取入口都按 active 账号走 */
+async function doSwitchAccount(id: string) {
+  if (anyDownloading.value) {
+    ElMessage.warning('任务进行中，请先停止后再切换账号')
+    return
+  }
+  try {
+    applyAccounts(await api.switchAccount(id))
+    ElMessage.success(`已切换到 ${activeAccount.value?.nickname || '该账号'}`)
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  }
+}
+
+/** 删除指定账号（已二次确认），删的是当前账号时后端会自动切到下一条 */
+async function doRemoveAccount(id: string) {
+  if (anyDownloading.value) {
+    ElMessage.warning('任务进行中，请先停止后再删除账号')
+    return
+  }
+  const target = accounts.value.find((a) => a.id === id)
+  const name = target?.nickname || '该账号'
+  const isCurrent = !!target?.active
+  const others = accounts.value.length - 1
+  const tail = isCurrent && others > 0
+    ? `它是当前账号，删除后会自动切换到其余 ${others} 个账号之一。`
+    : '删除后需要重新扫码才能加回来，已下载的文件不受影响。'
+  try {
+    await ElMessageBox.confirm(`确定删除账号「${name}」吗？${tail}`, '删除账号', {
+      type: 'warning',
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+      confirmButtonClass: 'el-button--danger',
+    })
+  } catch {
+    return
+  }
+  try {
+    applyAccounts(await api.removeAccount(id))
+    ElMessage.success(`已删除账号「${name}」`)
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  }
 }
 
 async function doLogout() {
@@ -167,8 +252,13 @@ async function doLogout() {
     ElMessage.warning('下载进行中，无法退出登录')
     return
   }
+  const me = activeAccount.value
+  const others = accounts.value.length - 1
+  const tip = others > 0
+    ? `将移除当前账号「${me?.nickname || '当前账号'}」，并自动切换到其余 ${others} 个账号之一。`
+    : '退出后需要重新扫码登录，已下载的文件不受影响。'
   try {
-    await ElMessageBox.confirm('退出后需要重新扫码登录，已下载的文件不受影响。', '退出登录', {
+    await ElMessageBox.confirm(tip, '退出登录', {
       type: 'warning',
       confirmButtonText: '退出',
       cancelButtonText: '取消',
@@ -177,16 +267,26 @@ async function doLogout() {
     return
   }
   await api.logout().catch(() => {})
-  cookieStatus.value = 'empty'
-  profile.value = { nickname: '', uniqueId: '', avatarUrl: '', secUid: '' }
-  if (settings.value) settings.value.cookie = ''
-  ElMessage.success('已退出登录')
+  // 退出只移除当前账号：其它账号还在，状态必须以后端为准重新拉一次
+  const s = await api.checkCookie().catch(() => null)
+  if (s) {
+    cookieStatus.value = s.status
+    profile.value = s.profile
+    applyAccounts(s.accounts)
+  }
+  api.getSettings().then((v) => (settings.value = v))
+  ElMessage.success(others > 0 ? '已退出该账号' : '已退出登录')
 }
 </script>
 
 <template>
   <div class="app-shell">
-    <SideBar @login="loginVisible = true" @logout="doLogout" />
+    <SideBar
+      @login="loginVisible = true"
+      @logout="doLogout"
+      @switch-account="doSwitchAccount"
+      @remove-account="doRemoveAccount"
+    />
 
     <div class="main-column">
       <main class="content">

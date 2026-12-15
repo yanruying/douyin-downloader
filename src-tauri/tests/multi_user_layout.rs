@@ -60,9 +60,11 @@ fn task(desc: &str, url: String, owner_nick: &str, owner_uid: &str, owner_sec: &
         kind: "video".into(),
         url,
         play_url: String::new(),
+        preview_url: String::new(),
         ext: ".mp4".into(),
         is_image: false,
         url_hash: format!("h-{desc}"),
+        data_size: 0,
     }
 }
 
@@ -233,7 +235,7 @@ async fn mix_folder_moves_existing_file_instead_of_redownloading() {
         after_first, after_second,
         "复用不应产生新的 GET 请求"
     );
-    assert_eq!(summary.skipped, 1, "应计入复用: {summary:?}");
+    assert_eq!(summary.reused, 1, "应计入复用: {summary:?}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -264,7 +266,7 @@ async fn date_prefix_toggle_moves_instead_of_redownloading() {
         "应改名为不带日期的文件: {files:?}"
     );
     assert_eq!(after_first, after_second, "复用不应产生新的 GET");
-    assert_eq!(summary.skipped, 1);
+    assert_eq!(summary.reused, 1, "应计入复用: {summary:?}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

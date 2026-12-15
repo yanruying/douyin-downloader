@@ -79,7 +79,7 @@ async function saveManual() {
   >
     <el-alert type="info" :closable="false" show-icon>
       <template #title>扫码登录（推荐）</template>
-      点击下方按钮打开内嵌登录窗口，扫码并完成二次验证后，程序会自动读取 Cookie 并关闭窗口。
+      点击下方按钮打开内嵌登录窗口，扫码并完成二次验证后，程序会自动读取 Cookie 并关闭窗口。已登录的账号不会被这次登录覆盖，可在侧栏头像里切换。
     </el-alert>
 
     <div class="qr-row">

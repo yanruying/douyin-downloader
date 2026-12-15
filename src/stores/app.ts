@@ -6,13 +6,16 @@
 
 import { computed, ref } from 'vue'
 import type {
+  AccountView,
   CookieStatus,
+  DownloadItemsEvent,
   DownloadSummary,
   FetchMode,
   ModeState,
   ProfileInfo,
   Settings,
   TaskRow,
+  UserEntry,
 } from '@/types/models'
 import { emptyModeState } from '@/types/models'
 
@@ -33,8 +36,13 @@ export function applyRuntime(list: ModeState[]) {
   for (const st of list) {
     const m = st.mode as FetchMode
     if (modes.value[m]) {
-      modes.value[m] = { ...modes.value[m], ...st }
+      modes.value[m] = {
+        ...modes.value[m],
+        ...st,
+        downloadItems: st.downloadItems ?? modes.value[m].downloadItems ?? [],
+      }
       resetIdCache(m)
+      resetDownloadItemIdx(m)
     }
   }
 }
@@ -93,6 +101,47 @@ export const profile = ref<ProfileInfo>({
 })
 export const settings = ref<Settings | null>(null)
 
+/**
+ * 已登录账号列表（后端是唯一权威）。
+ *
+ * 每一项都不带 cookie：cookie 只在 Rust 进程内流转，
+ * 前端只负责展示头像、昵称与状态。
+ */
+export const accounts = ref<AccountView[]>([])
+
+export function applyAccounts(list: AccountView[]) {
+  accounts.value = list
+}
+
+export const activeAccount = computed<AccountView | null>(
+  () => accounts.value.find((a) => a.active) ?? null,
+)
+
+/**
+ * 当前账号的关注列表缓存。
+ *
+ * 后端按 accountId 分开存，这里只投影当前账号那一份：
+ * 切账号时缓存自然跟着变，不需要额外请求。
+ */
+export const followingUsers = computed<UserEntry[]>(() => {
+  const id = activeAccount.value?.id
+  if (!id) return []
+  const g = settings.value?.following?.find((x) => x.accountId === id)
+  return g?.users ?? []
+})
+
+/** 关注列表最近一次更新时间，空串表示没更新过 */
+export const followingUpdatedAt = computed<string>(() => {
+  const id = activeAccount.value?.id
+  if (!id) return ''
+  return settings.value?.following?.find((x) => x.accountId === id)?.updatedAt ?? ''
+})
+
+/** 登录且没有可用账号时，抓取会失败；界面据此给提示 */
+export const usableAccountCount = computed(
+  () => accounts.value.filter((a) => a.status === 'ok').length,
+)
+
 /** 任一页面在下载 → 用来禁路由切换与获取按钮 */
 export const anyDownloading = computed(() =>
   Object.values(modes.value).some((m) => m.downloading),
@@ -112,16 +161,67 @@ export const speedText = computed(() => {
   return `${(v / 1024 / 1024).toFixed(2)} MB/s`
 })
 
-export const isLoggedIn = computed(
-  () => cookieStatus.value === 'ok' && !!profile.value.avatarUrl,
+/**
+ * 是否有可用账号。
+ *
+ * 判据是「账号列表里有一条状态为 ok」，不是「当前那条的头像非空」：
+ * 多账号下当前账号可能刚好过期，但其它账号还能用，侧栏不该退回登录按钮。
+ */
+export const isLoggedIn = computed(() =>
+  accounts.value.some((a) => a.status === 'ok'),
 )
 
-export const displayName = computed(() => profile.value.nickname)
+export const displayName = computed(
+  () => activeAccount.value?.nickname || profile.value.nickname,
+)
+
+/** 单作品下载进度的 id -> 下标索引，避免大批次增量更新退化为 O(n²) */
+const downloadItemIdx: Partial<Record<FetchMode, Map<string, number>>> = {}
+
+function resetDownloadItemIdx(m: FetchMode) {
+  downloadItemIdx[m] = undefined
+}
+
+function itemIndexOf(m: FetchMode): Map<string, number> {
+  let map = downloadItemIdx[m]
+  if (!map) {
+    map = new Map<string, number>()
+    const list = modes.value[m].downloadItems
+    for (let i = 0; i < list.length; i++) {
+      map.set(list[i].id, i)
+    }
+    downloadItemIdx[m] = map
+  }
+  return map
+}
+
+export function applyDownloadItems(ev: DownloadItemsEvent) {
+  const m = (ev.mode || 'post') as FetchMode
+  const cur = modes.value[m]
+  if (!cur) return
+  if (ev.reset) {
+    cur.downloadItems = ev.items.slice()
+    resetDownloadItemIdx(m)
+    return
+  }
+  if (!ev.items.length) return
+  const map = itemIndexOf(m)
+  for (const item of ev.items) {
+    const idx = map.get(item.id)
+    if (idx !== undefined && cur.downloadItems[idx]) {
+      cur.downloadItems[idx] = item
+    } else {
+      map.set(item.id, cur.downloadItems.length)
+      cur.downloadItems.push(item)
+    }
+  }
+}
 
 export function resetMode(m: FetchMode) {
   const url = modes.value[m].url
   modes.value[m] = { ...emptyModeState(m), url }
   resetIdCache(m)
+  resetDownloadItemIdx(m)
 }
 
 export function progressPercent(st: ModeState): number {
@@ -137,13 +237,17 @@ export function progressLabel(st: ModeState): string {
     return `${completed} / ${total} (${progressPercent(st)}%)`
   }
   if (!d) return `${completed} / ${total}`
-  const parts = [`成功 ${d.ok}`]
+  const parts = [d.reused ? `成功 ${d.ok}（复用 ${d.reused}）` : `成功 ${d.ok}`]
   if (d.skipped) parts.push(`跳过 ${d.skipped}`)
   if (d.failed) parts.push(`失败 ${d.failed}`)
   return (d.stopped ? '已停止 · ' : '已完成 · ') + parts.join(' · ')
 }
 
-/** 该页面是否应显示底部进度条：只有它自己在下载/刚下完时 */
+/** 该页面是否应显示底部进度条：正在下载、刚下完或有下载明细时 */
 export function showProgress(st: ModeState): boolean {
-  return st.downloading || (st.progress.total > 0 && !!st.lastDownload)
+  return (
+    st.downloading ||
+    (st.progress.total > 0 && !!st.lastDownload) ||
+    (!!st.lastDownload && st.downloadItems.length > 0)
+  )
 }

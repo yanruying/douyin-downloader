@@ -12,8 +12,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use douyin_downloader_lib::download::single::{download_one, DownloadOpts, Outcome};
-use douyin_downloader_lib::download::{run_queue, DownloadCtx};
+use douyin_downloader_lib::download::single::{
+    download_one, download_with_retry, DownloadOpts, Outcome,
+};
+use douyin_downloader_lib::download::{
+    marker, plan_downloads, run_planned_queue, run_queue, DownloadCtx,
+};
 use douyin_downloader_lib::models::TaskRow;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -128,6 +132,9 @@ fn opts<'a>(url: &'a str, folder: &'a std::path::Path, ext: &'a str) -> Download
         referer: "https://www.douyin.com/",
         cookie: "",
         exact_path: None,
+        expected_size: None,
+        cancel: None,
+        on_progress: None,
     }
 }
 
@@ -182,8 +189,8 @@ async fn range_beyond_eof_treated_as_complete() {
     let url = format!("http://{addr}/v.mp4");
     let client = reqwest::Client::new();
 
-    // .tmp 已经比服务端文件还大 → 服务端会回 416
-    std::fs::write(dir.join("测试文件.mp4.tmp"), vec![b'x'; 200]).unwrap();
+    // .tmp 大小恰好等于服务端文件总长 → 服务端回 416，核对 Content-Range 后原子落盘
+    std::fs::write(dir.join("测试文件.mp4.tmp"), BODY).unwrap();
 
     let out = download_one(&client, &opts(&url, &dir, ".mp4"), &|| false)
         .await
@@ -191,11 +198,28 @@ async fn range_beyond_eof_treated_as_complete() {
 
     match out {
         Outcome::Saved(p) => {
-            // 416 分支仅执行改名，内容保持原样
-            assert_eq!(std::fs::read(&p).unwrap().len(), 200);
+            assert_eq!(std::fs::read(&p).unwrap(), BODY);
         }
         Outcome::Stopped => panic!("416 应走完成分支"),
     }
+}
+
+#[tokio::test]
+async fn oversized_tmp_416_recovers_by_restarting() {
+    let (addr, _hits, _srv) = spawn_server(true).await;
+    let dir = tmp_dir("416_oversized");
+    let url = format!("http://{addr}/v.mp4");
+    let client = reqwest::Client::new();
+
+    // .tmp 比服务端真实文件还大（损坏的临时文件）→ 416 校验发现不一致后应清理并重下完整文件
+    std::fs::write(dir.join("测试文件.mp4.tmp"), vec![b'x'; 200]).unwrap();
+
+    let saved = download_with_retry(&client, &opts(&url, &dir, ".mp4"), &[], 3, &|| false)
+        .await
+        .unwrap()
+        .expect("应自动清理超长 .tmp 并重新下载成功");
+
+    assert_eq!(std::fs::read(&saved).unwrap(), BODY);
 }
 
 #[tokio::test]
@@ -256,9 +280,11 @@ date: "2025-01-01".into(),
         kind: "video".into(),
         url,
         play_url: String::new(),
+        preview_url: String::new(),
         ext: ".mp4".into(),
         is_image: false,
         url_hash: format!("h{n}"),
+        data_size: 0,
     }
 }
 
@@ -296,11 +322,11 @@ async fn queue_runs_all_and_throttles_progress() {
 
     // 这个测试服务端对任何 URL 都返回同一份 BODY（大小恒定），
     // 所以「大小预检」会把后续任务判为同一作品并复用 —— 这是设计行为。
-    // ok 含复用；skipped 是其中被复用的条数；failed 必须为 0。
+    // ok 含复用；reused 是其中被复用的条数；failed 必须为 0。
     assert_eq!(summary.ok, 12, "12 条都应成功处理: {summary:?}");
     assert_eq!(summary.failed, 0, "不应有失败: {summary:?}");
     println!("复用 {} 条，实际 HTTP 请求 {} 次",
-        summary.skipped, hits.load(Ordering::Relaxed));
+        summary.reused, hits.load(Ordering::Relaxed));
 
     // 大小预检复用后，磁盘上只保留被复用的那一份（同大小视为同一作品）
     fn count_mp4(dir: &std::path::Path) -> usize {
@@ -435,5 +461,345 @@ async fn queue_skips_existing_files() {
     assert_eq!(
         std::fs::read(base.join("Douyin_User").join("2025-01-01_任务0.mp4")).unwrap(),
         b"already-here-different-length"
+    );
+}
+
+/// 模拟大文件下载途中被 CDN 频繁断流（断 6 次，超过 max_retries=3）：
+/// 只要每次断流前都有新字节落入 .tmp，应自动沿 Range 续传直至完整落盘。
+#[tokio::test]
+async fn resumes_through_multiple_midstream_disconnects() {
+    let payload: Arc<Vec<u8>> = Arc::new((0..(512 * 1024)).map(|i| (i % 251) as u8).collect());
+    let chunk_cap = 90 * 1024usize; // 每次连接只发 90KB 就强断，512KB 需要 6 次连接
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let p_srv = payload.clone();
+
+    let _srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let data = p_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let total = data.len();
+                let start = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .and_then(|l| {
+                        l.split('=')
+                            .nth(1)
+                            .and_then(|v| v.split('-').next())
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+
+                let remain = total.saturating_sub(start);
+                let head = if start > 0 {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {remain}\r\nContent-Range: bytes {start}-{}/{total}\r\nConnection: close\r\n\r\n",
+                        total - 1
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    )
+                };
+                let _ = sock.write_all(head.as_bytes()).await;
+                let end = (start + chunk_cap).min(total);
+                let _ = sock.write_all(&data[start..end]).await;
+                let _ = sock.flush().await;
+                // 刻意提前关闭连接，模拟大文件拉流中途断链
+            });
+        }
+    });
+
+    let dir = tmp_dir("midstream_resume");
+    let url = format!("http://{addr}/big.mp4");
+    let client = douyin_downloader_lib::download::download_client().unwrap();
+    let mut o = opts(&url, &dir, ".mp4");
+    o.expected_size = Some(payload.len() as u64);
+
+    let saved = download_with_retry(&client, &o, &[], 3, &|| false)
+        .await
+        .unwrap()
+        .expect("大文件多次断流后应续传成功");
+
+    assert_eq!(std::fs::read(&saved).unwrap(), *payload);
+    assert!(!saved.with_extension("mp4.tmp").exists(), ".tmp 应清理干净");
+}
+
+/// 本地多文件服务器：按路径返回不同内容（用于验证同文案不同作品不覆盖）。
+async fn spawn_multi_server(
+    files: Vec<(&'static str, Vec<u8>)>,
+) -> (SocketAddr, Arc<AtomicU32>, tokio::task::JoinHandle<()>) {
+    let map: Arc<std::collections::HashMap<String, Vec<u8>>> = Arc::new(
+        files
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+    );
+    let head_hits = Arc::new(AtomicU32::new(0));
+    let head_hits2 = head_hits.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let map = map.clone();
+            let head_hits = head_hits2.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first = req.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("/");
+                if method == "HEAD" {
+                    head_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                let Some(body) = map.get(path) else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                if method != "HEAD" {
+                    let _ = sock.write_all(body).await;
+                }
+                let _ = sock.flush().await;
+            });
+        }
+    });
+
+    (addr, head_hits, handle)
+}
+
+#[tokio::test]
+async fn same_desc_works_in_same_batch_do_not_overwrite() {
+    let data_a = vec![b'A'; 120];
+    let data_b = vec![b'B'; 180];
+    let (addr, head_hits, _srv) =
+        spawn_multi_server(vec![("/a.mp4", data_a.clone()), ("/b.mp4", data_b.clone())]).await;
+
+    let base = tmp_dir("same_desc_batch");
+    let ctx = Arc::new(DownloadCtx {
+        client: douyin_downloader_lib::download::download_client().unwrap(),
+        cookie: String::new(),
+        referer: "https://www.douyin.com/".into(),
+        concurrency: 2,
+        include_date: true,
+        use_mix_folder: false,
+        root: base.clone(),
+        folder_suffix: String::new(),
+    });
+
+    let mut r1 = task(1, format!("http://{addr}/a.mp4"));
+    r1.aweme_id = "7712823165698000001".into();
+    r1.desc = "早安打卡".into();
+    r1.data_size = data_a.len() as u64;
+
+    let mut r2 = task(2, format!("http://{addr}/b.mp4"));
+    r2.aweme_id = "7712823165698000002".into();
+    r2.desc = "早安打卡".into();
+    r2.data_size = data_b.len() as u64;
+
+    let rows = vec![r1, r2];
+    let (todo, already) = plan_downloads(&rows, &ctx);
+    assert_eq!(todo.len(), 2, "同文案两作品都应进入待下载，不能互相覆盖");
+    assert_eq!(already.len(), 0);
+    assert_ne!(todo[0].target, todo[1].target, "两个作品目标路径必须不同");
+
+    let summary = run_planned_queue(
+        todo.clone(),
+        std::collections::HashSet::new(),
+        ctx.clone(),
+        || false,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.ok, 2);
+    assert_eq!(summary.failed, 0);
+    assert_eq!(head_hits.load(Ordering::Relaxed), 0, "已有 data_size 时不应发 HEAD");
+
+    // 两个文件均完整落盘且互不覆盖
+    assert_eq!(std::fs::read(&todo[0].target).unwrap(), data_a);
+    assert_eq!(std::fs::read(&todo[1].target).unwrap(), data_b);
+
+    // 再次规划同一批次：应精确命中已存在并全部跳过
+    let (todo2, already2) = plan_downloads(&rows, &ctx);
+    assert_eq!(todo2.len(), 0, "二次下载应全部识别为已存在");
+    assert_eq!(already2.len(), 2);
+}
+
+#[tokio::test]
+async fn same_desc_cross_batch_preserves_old_and_downloads_new() {
+    let data_a = vec![b'A'; 120];
+    let data_b = vec![b'B'; 180];
+    let (addr, _head_hits, _srv) =
+        spawn_multi_server(vec![("/a.mp4", data_a.clone()), ("/b.mp4", data_b.clone())]).await;
+
+    let base = tmp_dir("same_desc_cross");
+    let user_dir = base.join("Douyin_User");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    // 昨天已下载作品 A（干净无后缀名）
+    let old_path = user_dir.join("2025-01-01_早安打卡.mp4");
+    std::fs::write(&old_path, &data_a).unwrap();
+
+    let ctx = Arc::new(DownloadCtx {
+        client: douyin_downloader_lib::download::download_client().unwrap(),
+        cookie: String::new(),
+        referer: "https://www.douyin.com/".into(),
+        concurrency: 2,
+        include_date: true,
+        use_mix_folder: false,
+        root: base.clone(),
+        folder_suffix: String::new(),
+    });
+
+    let mut r_a = task(1, format!("http://{addr}/a.mp4"));
+    r_a.aweme_id = "7712823165698000001".into();
+    r_a.desc = "早安打卡".into();
+    r_a.data_size = data_a.len() as u64;
+
+    let mut r_b = task(2, format!("http://{addr}/b.mp4"));
+    r_b.aweme_id = "7712823165698000002".into();
+    r_b.desc = "早安打卡".into();
+    r_b.data_size = data_b.len() as u64;
+
+    // 场景 1：仅单独下载新作品 B（跨批次碰撞）
+    let (todo_single, already_single) = plan_downloads(std::slice::from_ref(&r_b), &ctx);
+    assert_eq!(already_single.len(), 0, "磁盘大小不同，不能误判为已存在");
+    assert_eq!(todo_single.len(), 1);
+    assert_ne!(todo_single[0].target, old_path, "必须分配消歧路径，不覆盖作品 A");
+
+    // 场景 2：一起抓主页（新作品 B 排在前面，旧作品 A 排在后面）
+    let (todo_both, already_both) = plan_downloads(&[r_b.clone(), r_a.clone()], &ctx);
+    assert_eq!(already_both.len(), 1, "旧作品 A 应继续认领原文件并跳过");
+    assert_eq!(already_both[0].target, old_path);
+    assert_eq!(todo_both.len(), 1, "只需下载新作品 B");
+    assert_ne!(todo_both[0].target, old_path);
+
+    let protected = already_both.iter().map(|p| p.target.clone()).collect();
+    let summary = run_planned_queue(todo_both.clone(), protected, ctx, || false, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(summary.ok, 1);
+    assert_eq!(std::fs::read(&old_path).unwrap(), data_a, "旧作品 A 保持原样");
+    assert_eq!(std::fs::read(&todo_both[0].target).unwrap(), data_b, "新作品 B 完整落盘");
+}
+
+#[test]
+fn renamed_author_reuses_old_dir_respecting_mode_suffix() {
+    let base = tmp_dir("rename_dir");
+    let sec = "MS4wLjABAAAA_RENAME_TEST";
+    let old_post = base.join("旧昵称-1001");
+    let old_like = base.join("旧昵称-1001-like");
+    marker::ensure(&old_post, sec).unwrap();
+    marker::ensure(&old_like, sec).unwrap();
+
+    let mut row = task(1, "http://example.invalid/a.mp4".into());
+    row.owner_nickname = "新昵称".into();
+    row.owner_unique_id = "1001".into();
+    row.owner_sec_uid = sec.into();
+
+    let ctx_post = DownloadCtx {
+        client: reqwest::Client::new(),
+        cookie: String::new(),
+        referer: String::new(),
+        concurrency: 1,
+        include_date: true,
+        use_mix_folder: false,
+        root: base.clone(),
+        folder_suffix: String::new(),
+    };
+    let ctx_like = DownloadCtx {
+        client: reqwest::Client::new(),
+        cookie: String::new(),
+        referer: String::new(),
+        concurrency: 1,
+        include_date: true,
+        use_mix_folder: false,
+        root: base.clone(),
+        folder_suffix: "-like".into(),
+    };
+
+    assert_eq!(ctx_post.user_dir(&row), old_post, "主页模式应复用旧主页目录而非 -like");
+    assert_eq!(ctx_like.user_dir(&row), old_like, "点赞模式应复用旧 -like 目录");
+}
+
+/// 回归测试：当所有并发槽位都占满且在途连接卡住（模拟大文件慢速下载/服务端挂起）时，
+/// 触发停止信号必须在极短时间内（< 1s）立即中断所有在途任务并返回 stopped=true，
+/// 不能卡在 acquire_owned().await 上等大文件下完。
+#[tokio::test]
+async fn stop_cancels_immediately_even_when_all_slots_stalled() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // 模拟极慢/挂起的大文件响应：发完 1KB 后保持连接 30 秒不关
+    let _srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let head = "HTTP/1.1 200 OK\r\nContent-Length: 10485760\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&vec![b'Z'; 1024]).await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+        }
+    });
+
+    let base = tmp_dir("instant_stop");
+    let rows: Vec<TaskRow> = (0..10)
+        .map(|i| task(i, format!("http://{addr}/slow{i}.mp4")))
+        .collect();
+
+    let ctx = Arc::new(DownloadCtx {
+        client: douyin_downloader_lib::download::download_client().unwrap(),
+        cookie: String::new(),
+        referer: String::new(),
+        concurrency: 3, // 3 个槽位全部被占满，剩下 7 个卡在等待信号量
+        include_date: false,
+        use_mix_folder: false,
+        root: base,
+        folder_suffix: String::new(),
+    });
+
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let f2 = flag.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        f2.store(true, Ordering::Relaxed);
+    });
+
+    let started = std::time::Instant::now();
+    let summary = run_queue(rows, ctx, move || flag.load(Ordering::Relaxed), |_| {})
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(summary.stopped, "应标记为 stopped: {summary:?}");
+    assert_eq!(summary.failed, 0, "用户主动停止不应计入失败: {summary:?}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "停止下载必须在 2 秒内响应，实际耗时 {:?}",
+        elapsed
     );
 }

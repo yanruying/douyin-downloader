@@ -21,13 +21,20 @@ fn grab_param(url: &str, key: &str) -> Option<String> {
     }
 }
 
-/// 从长直链里抽出 `video_id` / `file_id` 拼成简短可复用链接。
+/// 从长直链里抽出 `video_id`（及可选的 `file_id`）拼成简短可复用链接。
+///
+/// 带上 `file_id` 能锁定具体码率的那个文件，播放的才是列表里选中的清晰度；
+/// 服务端会 302 到某个 CDN 节点，落到哪台是随机的，个别节点在「浏览器直接从
+/// 地址栏打开、没有 Referer」时会返回 403 —— 这是节点侧的防盗链策略，与链接
+/// 是否带 `file_id` 无关，刷新一两次即可拿到可用节点。
 pub fn simplify_play_url(url: &str) -> Option<String> {
     let vid = grab_param(url, "video_id")?;
-    let fid = grab_param(url, "file_id")?;
-    Some(format!(
-        "https://www.douyin.com/aweme/v1/play/?video_id={vid}&file_id={fid}"
-    ))
+    match grab_param(url, "file_id") {
+        Some(fid) => Some(format!(
+            "https://www.douyin.com/aweme/v1/play/?video_id={vid}&file_id={fid}"
+        )),
+        None => Some(format!("https://www.douyin.com/aweme/v1/play/?video_id={vid}")),
+    }
 }
 
 /// 写直链文件。返回落盘路径。
@@ -40,12 +47,55 @@ pub fn write_urls(
     std::fs::create_dir_all(folder)?;
     let filename = format!("{}.txt", sanitize_filename(base_name, 150));
     let path = folder.join(filename);
+    std::fs::write(&path, build_urls_text(rows, with_desc))?;
+    Ok(path.to_string_lossy().to_string())
+}
 
+/// 一组属于同一个作者的作品。
+pub struct OwnerGroup<'a> {
+    /// 作者目录名（昵称-unique_id）。空串表示这批作品没有归属信息。
+    pub name: String,
+    pub rows: Vec<&'a TaskRow>,
+}
+
+/// 按作者分别写直链文件。
+///
+/// 批量获取会把多个作者的作品合并到同一页，只写一个文件会让别人的作品
+/// 混进第一个人的直链里。这里每人一份，返回第一份的路径用于界面跳转。
+pub fn write_urls_grouped(
+    folder: &Path,
+    fallback_name: &str,
+    groups: &[OwnerGroup<'_>],
+    with_desc: bool,
+) -> AppResult<String> {
+    std::fs::create_dir_all(folder)?;
+    let multi = groups.len() > 1;
+    let mut first: Option<String> = None;
+
+    for g in groups {
+        // 只有一个作者时保持旧产物名；多作者才按各自的目录名分文件
+        let name = if multi && !g.name.is_empty() {
+            g.name.clone()
+        } else {
+            fallback_name.to_string()
+        };
+        let rows: Vec<TaskRow> = g.rows.iter().map(|r| (*r).clone()).collect();
+        let p = write_urls(folder, &name, &rows, with_desc)?;
+        if first.is_none() {
+            first = Some(p);
+        }
+    }
+
+    first.ok_or_else(|| AppError::msg("没有可导出的作品"))
+}
+
+fn build_urls_text(rows: &[TaskRow], with_desc: bool) -> String {
     let mut lines = String::new();
     let mut idx = 0usize;
     for r in rows {
-        // 仅导出视频作品，图集与实况不计入直链文件
-        if r.kind != "video" {
+        // 只导出能播的视频：普通视频与实况图（实况的 v 也是 mp4），
+        // 静态图集不是视频，跳过。
+        if r.kind != "video" && r.kind != "live" {
             continue;
         }
         // 用 play_url（含 video_id/file_id 的那条）而不是下载用的 CDN 直链：
@@ -60,12 +110,11 @@ pub fn write_urls(
             lines.push('\n');
         }
     }
-
-    std::fs::write(&path, lines)?;
-    Ok(path.to_string_lossy().to_string())
+    lines
 }
 
 /// 一行作品数据（Excel）。
+#[derive(Clone)]
 pub struct ExcelRow {
     pub kind: String,
     pub publish_time: String,
@@ -99,7 +148,43 @@ pub fn write_xlsx(folder: &Path, base_name: &str, rows: &[ExcelRow]) -> AppResul
     std::fs::create_dir_all(folder)?;
     let filename = format!("{}.xlsx", sanitize_filename(base_name, 150));
     let path = folder.join(filename);
+    write_sheet(&path, rows)?;
+    Ok(path.to_string_lossy().to_string())
+}
 
+/// 一组属于同一个作者的 Excel 行。
+pub struct ExcelGroup {
+    pub name: String,
+    pub rows: Vec<ExcelRow>,
+}
+
+/// 按作者分别写 Excel。返回第一份的路径。
+pub fn write_xlsx_grouped(
+    folder: &Path,
+    fallback_name: &str,
+    groups: &[ExcelGroup],
+) -> AppResult<String> {
+    std::fs::create_dir_all(folder)?;
+    let multi = groups.len() > 1;
+    let mut first: Option<String> = None;
+
+    for g in groups {
+        let name = if multi && !g.name.is_empty() {
+            g.name.clone()
+        } else {
+            fallback_name.to_string()
+        };
+        let p = write_xlsx(folder, &name, &g.rows)?;
+        if first.is_none() {
+            first = Some(p);
+        }
+    }
+
+    first.ok_or_else(|| AppError::msg("没有可导出的作品"))
+}
+
+
+fn write_sheet(path: &Path, rows: &[ExcelRow]) -> AppResult<()> {
     let mut wb = Workbook::new();
     let ws = wb.add_worksheet();
     ws.set_name("作品数据").map_err(map_xlsx)?;
@@ -157,8 +242,8 @@ pub fn write_xlsx(folder: &Path, base_name: &str, rows: &[ExcelRow]) -> AppResul
     ws.set_column_width(9, 12.0).map_err(map_xlsx)?;
     ws.set_column_width(10, 50.0).map_err(map_xlsx)?;
 
-    wb.save(&path).map_err(map_xlsx)?;
-    Ok(path.to_string_lossy().to_string())
+    wb.save(path).map_err(map_xlsx)?;
+    Ok(())
 }
 
 fn map_xlsx(e: XlsxError) -> AppError {
@@ -182,18 +267,27 @@ date: "2025-01-01".into(),
             kind: kind.into(),
             url: url.into(),
             play_url: String::new(),
+            preview_url: String::new(),
             ext: ".mp4".into(),
             is_image: kind != "video",
             url_hash: "abcd1234".into(),
+            data_size: 0,
         }
     }
 
     #[test]
-    fn simplify_extracts_ids() {
-        let u = "https://v3-web.douyinvod.com/x/video.mp4?video_id=v123&file_id=f456&a=1";
+    fn simplify_keeps_video_id_and_file_id_only() {
+        // 只保留 video_id 与 file_id，其余参数（line/sign/is_play_url/source…）
+        // 依赖签名或会话，留着会失效并让部分作品 403。
+        let u = "https://www.douyin.com/aweme/v1/play/?video_id=v123&file_id=f456&line=0&sign=abc&is_play_url=1&source=PackSourceEnum_PUBLISH";
         assert_eq!(
             simplify_play_url(u).unwrap(),
             "https://www.douyin.com/aweme/v1/play/?video_id=v123&file_id=f456"
+        );
+        // 没有 file_id 时只拼 video_id
+        assert_eq!(
+            simplify_play_url("https://v3-web.douyinvod.com/x.mp4?video_id=v9&a=1").unwrap(),
+            "https://www.douyin.com/aweme/v1/play/?video_id=v9"
         );
         assert!(simplify_play_url("https://x/y.mp4").is_none());
     }
@@ -210,10 +304,8 @@ date: "2025-01-01".into(),
         let p = write_urls(&dir, "t", &[r], false).unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
 
-        assert!(
-            text.contains("video_id=V123&file_id=F456"),
-            "应导出 play 链接: {text}"
-        );
+        assert!(text.contains("video_id=V123"), "应导出 play 链接: {text}");
+        assert!(text.contains("file_id=F456"), "应保留 file_id: {text}");
         assert!(!text.contains("douyinvod.com"), "不应导出会过期的 CDN 直链");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -233,20 +325,25 @@ date: "2025-01-01".into(),
     }
 
     #[test]
-    fn urls_file_only_videos() {
+    fn urls_file_skips_static_images_but_keeps_live() {
         let dir = std::env::temp_dir().join("dy_urls_test");
         let _ = std::fs::remove_dir_all(&dir);
         let rows = vec![
             row("video", "https://x/v.mp4?video_id=v1&file_id=f1", "标题甲"),
             row("image", "https://x/i.jpg", "图集"),
             row("video", "https://x/plain.mp4", "标题乙"),
+            // 实况图也是 mp4，必须导出
+            row("live", "https://x/live.mp4?video_id=v2&file_id=f2", "实况甲"),
         ];
         let p = write_urls(&dir, "张三-abc", &rows, false).unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
-        assert!(text.contains("video_id=v1&file_id=f1"));
+        assert!(text.contains("video_id=v1"));
+        assert!(text.contains("file_id=f1"), "应保留 file_id: {text}");
         assert!(text.contains("https://x/plain.mp4"));
-        assert!(!text.contains("i.jpg"), "图集不应出现在直链文件");
-        assert_eq!(text.lines().filter(|l| !l.is_empty()).count(), 2);
+        assert!(text.contains("video_id=v2"), "实况图应出现在直链文件: {text}");
+        assert!(text.contains("file_id=f2"), "实况图应保留 file_id: {text}");
+        assert!(!text.contains("i.jpg"), "静态图集不应出现在直链文件");
+        assert_eq!(text.lines().filter(|l| !l.is_empty()).count(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -288,6 +385,82 @@ date: "2025-01-01".into(),
         }];
         let p = write_xlsx(&dir, "张三", &rows).unwrap();
         assert!(std::fs::metadata(&p).unwrap().len() > 1000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grouped_urls_split_per_owner() {
+        // 批量获取把多个作者的作品合并到一页，导出必须每人一份文件，
+        // 否则后来者的作品会被写进第一个人的直链里
+        let dir = std::env::temp_dir().join("dy_urls_grouped");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut a = row("video", "https://x/a.mp4?video_id=va&file_id=fa", "甲的作品");
+        a.owner_nickname = "张三".into();
+        a.owner_unique_id = "111".into();
+        let mut b = row("video", "https://x/b.mp4?video_id=vb&file_id=fb", "乙的作品");
+        b.owner_nickname = "李四".into();
+        b.owner_unique_id = "222".into();
+
+        let groups = vec![
+            OwnerGroup { name: "张三-111".into(), rows: vec![&a] },
+            OwnerGroup { name: "李四-222".into(), rows: vec![&b] },
+        ];
+        let first = write_urls_grouped(&dir, "兜底", &groups, false).unwrap();
+        assert!(first.contains("张三-111"), "返回第一份路径: {first}");
+
+        let a_text = std::fs::read_to_string(dir.join("张三-111.txt")).unwrap();
+        let b_text = std::fs::read_to_string(dir.join("李四-222.txt")).unwrap();
+        assert!(a_text.contains("video_id=va"), "甲文件应只有甲的作品: {a_text}");
+        assert!(!a_text.contains("video_id=vb"), "甲文件混入了乙的作品: {a_text}");
+        assert!(b_text.contains("video_id=vb"), "乙文件应只有乙的作品: {b_text}");
+        assert!(!b_text.contains("video_id=va"), "乙文件混入了甲的作品: {b_text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_owner_keeps_legacy_filename() {
+        // 只有一个作者时不改文件名，保持与旧版本产物一致
+        let dir = std::env::temp_dir().join("dy_urls_single");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut a = row("video", "https://x/a.mp4?video_id=va&file_id=fa", "作品");
+        a.owner_nickname = "张三".into();
+        a.owner_unique_id = "111".into();
+
+        let groups = vec![OwnerGroup { name: "张三-111".into(), rows: vec![&a] }];
+        let p = write_urls_grouped(&dir, "张三-111-like", &groups, false).unwrap();
+        assert!(p.ends_with("张三-111-like.txt"), "单作者应沿用兜底名: {p}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grouped_xlsx_split_per_owner() {
+        let dir = std::env::temp_dir().join("dy_xlsx_grouped");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mk = |desc: &str| ExcelRow {
+            kind: "视频".into(),
+            publish_time: "2025-01-01".into(),
+            desc: desc.into(),
+            mix: String::new(),
+            digg: 1,
+            comment: 2,
+            collect: 3,
+            share: 4,
+            recommend: 5,
+            duration: "15秒".into(),
+            link: "https://www.douyin.com/video/1".into(),
+        };
+        let (r1, r2) = (mk("甲"), mk("乙"));
+        let groups = vec![
+            ExcelGroup { name: "张三-111".into(), rows: vec![r1] },
+            ExcelGroup { name: "李四-222".into(), rows: vec![r2] },
+        ];
+        let first = write_xlsx_grouped(&dir, "兜底", &groups).unwrap();
+        assert!(first.contains("张三-111"));
+        assert!(dir.join("张三-111.xlsx").exists(), "甲的文件应存在");
+        assert!(dir.join("李四-222.xlsx").exists(), "乙的文件应存在");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

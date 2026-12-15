@@ -52,6 +52,22 @@ impl DouyinClient {
         api::fetch_self_profile(&self.client, cookie).await
     }
 
+    /// 抓当前登录账号自己的关注列表。
+    ///
+    /// 只能是自己：别人的关注列表接口恒返回隐私错误码 2096。
+    pub async fn fetch_following<S>(
+        &self,
+        sec_user_id: &str,
+        cookie: &str,
+        should_stop: S,
+    ) -> AppResult<api::FollowingOutcome>
+    where
+        S: Fn() -> bool,
+    {
+        let ctx = api::FetchCtx::new(self.client.clone(), self.sim.clone(), cookie.to_string());
+        ctx.fetch_following(sec_user_id, should_stop).await
+    }
+
     /// 抓取作品。`on_page` 每页回调一次，携带该页原始 aweme，调用方应当
     /// **在回调里就地解析**并把需要的字段留下来——原始 JSON 用完即弃，
     /// 否则几千条作品会把内存顶到几百 MB。
@@ -95,9 +111,15 @@ impl DouyinClient {
             return Ok((profile, api::FetchOutcome::done(1)));
         }
 
-        // 收藏接口仅支持当前登录账号（他人 sec_uid 一律返回 3002279，
-        // 与风控无关：同账号主页作品可正常抓到，冷却后重试结果不变）。
-        // 与其让用户看到一串风控码，不如直接说清楚限制。
+        // 收藏 / 点赞两个列表接口都只对「本人 cookie + 本人 sec_user_id」返回数据：
+        //
+        // - 收藏：他人 sec_uid 一律返回 3002279，与风控无关（同账号主页作品可正常抓到，
+        //   冷却后重试结果不变）。
+        // - 点赞：他人 sec_uid 返回 `aweme_list: []`，连 `max_cursor` 都不给，
+        //   而 `status_code` 仍是 0 —— 不报错、不提示，静默给一个空列表。
+        //
+        // 后者最坑：用户点了「获取」，转一圈回来 0 个文件，日志里也没有任何线索。
+        // 与其让人对着空结果发呆，不如在发请求前就把限制说清楚。
         let (sec, self_profile) = if url.is_empty() {
             let p = api::fetch_self_profile(&self.client, cookie).await?;
             if p.sec_uid.is_empty() {
@@ -110,12 +132,23 @@ impl DouyinClient {
                 .ok_or_else(|| AppError::msg("无法从链接解析 sec_user_id"))?;
 
             if mode == FetchMode::Collect {
-                // 只在这一模式下校验，避免多打一次 profile 请求
+                // 只在这一模式下硬校验，避免多打一次 profile 请求
                 let me = api::fetch_self_profile(&self.client, cookie).await?;
                 if !me.sec_uid.is_empty() && me.sec_uid != sec {
                     return Err(AppError::msg(
                         "收藏作品只能获取当前登录账号的收藏。请留空链接直接获取，或先登录该账号",
                     ));
+                }
+            } else if mode == FetchMode::Favorite {
+                // 点赞同理，但这里取身份失败不拦：批量抓取时每个链接都要多打一次
+                // profile，把网络抖动变成硬失败得不偿失。取到了才发现不是本人，
+                // 那必须说清楚——否则用户只会看到「0 个文件」。
+                if let Ok(me) = api::fetch_self_profile(&self.client, cookie).await {
+                    if !me.sec_uid.is_empty() && me.sec_uid != sec {
+                        return Err(AppError::msg(
+                            "点赞作品只有本人可见，换成别人的链接一律拿不到数据。请留空链接直接获取，或先登录该账号",
+                        ));
+                    }
                 }
             }
             (sec, None)
@@ -142,6 +175,141 @@ impl DouyinClient {
         mode: FetchMode,
     ) -> AppResult<(ProfileInfo, api::FetchOutcome)> {
         self.fetch_all(url, cookie, mode, || false, |_| {}, |_, _| {}).await
+    }
+
+    /// 多账号分段并行抓取。
+    ///
+    /// 只有「主页作品 / 点赞作品」两种模式走并行：它们的 `max_cursor` 是毫秒
+    /// 时间戳，实测与账号无关、可任意跳跃，多条游标链覆盖的区间互不重叠。
+    /// 收藏接口的游标在 body 里、步进语义未验证，仍走单账号串行；
+    /// 单作品只要一次请求，并行没有意义。
+    ///
+    /// `cookies` 只有第一份会被用来查资料和解析链接，其余仅参与翻页——
+    /// 目标作品的归属与「用谁的 cookie 查」无关，用第一份是为了行为可预期。
+    pub async fn fetch_all_multi<F, S, P>(
+        &self,
+        url: &str,
+        cookies: &[String],
+        mode: FetchMode,
+        should_stop: S,
+        on_profile: P,
+        on_page: F,
+    ) -> AppResult<(ProfileInfo, api::FetchOutcome)>
+    where
+        F: FnMut(u32, &[Value]) + Send,
+        S: Fn() -> bool + Sync,
+        P: FnOnce(&ProfileInfo),
+    {
+        let primary = cookies.first().map(|s| s.as_str()).unwrap_or_default();
+        if cookies.len() < 2 || !matches!(mode, FetchMode::Post | FetchMode::Favorite) {
+            // 单账号或不可并行的模式：原样退回串行路径
+            return self
+                .fetch_all(url, primary, mode, should_stop, on_profile, on_page)
+                .await;
+        }
+
+        // 解析目标与拿资料用第一份 cookie，再按份数造出各自的请求上下文
+        let (profile, sec) = self
+            .resolve_target(url, primary, mode, on_profile)
+            .await?;
+
+        // 点赞列表只对「本人 cookie + 本人 sec_user_id」返回数据。
+        //
+        // 实测（三个账号两两交叉请求）：用非本人账号的 cookie 请求同一份点赞列表，
+        // 服务端返回 `aweme_list: []`，顶层连 `max_cursor` / `has_more` 都不给，
+        // 而 `status_code` 仍是 0——不报错、不提示，就是空。
+        //
+        // 于是并行翻页必然出事：`Frontier` 的游标由所有账号竞争领取，任意一个非本人
+        // 账号抢到游标都会拿到空页，`next` 退化成 0 而不再推进，这条游标链当场断掉，
+        // 剩下的账号也只会重复同样的空页。最终结果就是「只有第一页那几十条」。
+        //
+        // 所以点赞模式先把 cookies 收敛到目标账号本人那一份；收敛后不足两份就回串行，
+        // 那正是唯一被验证能翻完全程的路径。
+        let cookies: Vec<String> = if mode == FetchMode::Favorite {
+            let mut mine = Vec::new();
+            let mut probed = 0usize;
+            for c in cookies {
+                if let Ok(p) = api::fetch_self_profile(&self.client, c).await {
+                    probed += 1;
+                    if p.sec_uid == sec {
+                        mine.push(c.clone());
+                    }
+                }
+            }
+            if mine.is_empty() {
+                // 目标不是任何已登录账号本人：接口对这种请求只会回空列表，
+                // 与其让用户看着「0 个文件」发懵，不如直接把原因说清。
+                return Err(AppError::msg(if probed == 0 {
+                    "无法确认当前登录账号身份，请检查网络后重试"
+                } else {
+                    "点赞作品只有本人可见：请用该账号登录后留空链接直接获取，或换用本人主页链接"
+                }));
+            }
+            mine
+        } else {
+            cookies.to_vec()
+        };
+
+        if cookies.len() < 2 {
+            // 收敛后只剩一份（点赞模式的常态）：并行已无意义，直接串行。
+            // 不能再走 fetch_all —— 它会把 on_profile 再调一次，而这里已经消费掉了。
+            let ctx = api::FetchCtx::new(
+                self.client.clone(),
+                self.sim.clone(),
+                cookies[0].clone(),
+            );
+            let outcome = ctx.fetch_all(&sec, mode, should_stop, on_page).await?;
+            return Ok((profile, outcome));
+        }
+
+        let ctxs: Vec<api::FetchCtx> = cookies
+            .iter()
+            .map(|c| api::FetchCtx::new(self.client.clone(), self.sim.clone(), c.clone()))
+            .collect();
+        let outcome =
+            api::FetchCtx::fetch_concurrent(&ctxs, &sec, mode, &should_stop, on_page).await?;
+        Ok((profile, outcome))
+    }
+
+    /// 解析抓取目标：返回 (目标作者资料, sec_uid)。单作品模式不适用。
+    async fn resolve_target<P>(
+        &self,
+        url: &str,
+        cookie: &str,
+        mode: FetchMode,
+        on_profile: P,
+    ) -> AppResult<(ProfileInfo, String)>
+    where
+        P: FnOnce(&ProfileInfo),
+    {
+        let url = url.trim();
+        let (sec, self_profile) = if url.is_empty() {
+            let p = api::fetch_self_profile(&self.client, cookie).await?;
+            if p.sec_uid.is_empty() {
+                return Err(AppError::msg("无法获取本人账号标识，请重新登录后再试"));
+            }
+            (p.sec_uid.clone(), Some(p))
+        } else {
+            let sec = api::resolve_sec_user_id(&self.client, url, cookie)
+                .await
+                .ok_or_else(|| AppError::msg("无法从链接解析 sec_user_id"))?;
+            if mode == FetchMode::Collect {
+                let me = api::fetch_self_profile(&self.client, cookie).await?;
+                if !me.sec_uid.is_empty() && me.sec_uid != sec {
+                    return Err(AppError::msg(
+                        "收藏作品只能获取当前登录账号的收藏。请留空链接直接获取，或先登录该账号",
+                    ));
+                }
+            }
+            (sec, None)
+        };
+
+        let profile = match self_profile {
+            Some(p) => p,
+            None => api::fetch_profile_info(&self.client, &sec, cookie).await?,
+        };
+        on_profile(&profile);
+        Ok((profile, sec))
     }
 
     /// 本人主页链接（设置页展示 / 调试用）。

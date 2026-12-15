@@ -79,13 +79,36 @@ pub fn build_expected_filename(
     date_str: &str,
     include_date: bool,
 ) -> PathBuf {
+    build_expected_filename_with_tag(desc, ext, is_image, mix_name, date_str, include_date, None)
+}
+
+/// 预期落盘相对路径（可选附加确定性消歧后缀 `tag`，如 `aweme_id` 尾段）。
+///
+/// 同作者出现两个文案相同的作品时，为避免互相覆盖或并发写同一 `.tmp`，
+/// 在主干末尾拼上 `_<tag>`，同时严格遵守 240 字节文件名预算，保证截断后后缀仍在。
+pub fn build_expected_filename_with_tag(
+    desc: &str,
+    ext: &str,
+    is_image: bool,
+    mix_name: Option<&str>,
+    date_str: &str,
+    include_date: bool,
+    tag: Option<&str>,
+) -> PathBuf {
     let base = if include_date && !date_str.is_empty() {
         format!("{date_str}_{desc}")
     } else {
         desc.to_string()
     };
     let clean = sanitize_filename(&base, usize::MAX);
-    let filename = format!("{}{}", truncate_for_fs(&clean, ext), ext);
+    let filename = match tag.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => {
+            let safe_tag = sanitize_filename(t, 32);
+            let suffix = format!("_{safe_tag}{ext}");
+            format!("{}{}", truncate_for_fs(&clean, &suffix), suffix)
+        }
+        None => format!("{}{}", truncate_for_fs(&clean, ext), ext),
+    };
     let mut p = PathBuf::new();
     if let Some(mix) = mix_name {
         if !mix.is_empty() {

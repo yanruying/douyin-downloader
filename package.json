@@ -1,13 +1,15 @@
 {
   "name": "douyin-downloader",
   "private": true,
-  "version": "4.0.2",
+  "version": "4.1.10",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vue-tsc --noEmit && vite build",
+    "build": "node scripts/sync-version.mjs && vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
+    "release": "node scripts/sync-version.mjs && tauri build",
+    "sync-version": "node scripts/sync-version.mjs",
     "test": "vitest run"
   },
   "dependencies": {

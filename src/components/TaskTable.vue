@@ -16,14 +16,23 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { TaskRow, TaskKind } from '@/types/models'
 import { KIND_LABEL } from '@/types/models'
+import { computeMarqueeBox, filterTasks } from '@/utils/filter'
+import type { Bounds, RectBox } from '@/utils/filter'
+import { applyCheckboxClick, applyRowClick } from '@/utils/selection'
 
 const props = defineProps<{
   rows: TaskRow[]
+  search?: string
   disabled: boolean
 }>()
 
 const emit = defineEmits<{
   'update:selected': [ids: string[]]
+  'update:visible-count': [count: number]
+  /** 双击某行：请求预览该作品 */
+  preview: [row: TaskRow]
+  /** 右键某行：同步当前命中行给右键菜单 */
+  'row-contextmenu': [row: TaskRow]
 }>()
 
 const wrapRef = ref<HTMLElement>()
@@ -31,13 +40,22 @@ const typeFilter = ref<TaskKind[]>(['video', 'image', 'live'])
 
 /** 选中集合。整体替换而不是原地改，才能被 Vue 追踪。 */
 const selected = ref<Set<string>>(new Set())
+/** Windows 风格区间选择的锚点索引（对应 visibleRows 下标） */
+let anchorIndex: number | null = null
+/** 最近一次点击复选框时是否按住 Shift（el-checkbox 的 @change 不带原生事件） */
+let checkboxShiftDown = false
 
 /** 已渲染行数窗口 */
 const RENDER_STEP = 150
 const renderLimit = ref(RENDER_STEP)
 
-const visibleRows = computed(() => props.rows.filter((r) => typeFilter.value.includes(r.kind)))
+const visibleRows = computed(() => filterTasks(props.rows, typeFilter.value, props.search ?? ''))
 const renderedRows = computed(() => visibleRows.value.slice(0, renderLimit.value))
+const emptyText = computed(() => {
+  if (!props.rows.length) return '还没有作品，先获取一次'
+  if (props.search?.trim()) return '没有匹配的作品'
+  return '当前类型过滤下没有作品'
+})
 
 const allSelected = computed(() => {
   const n = visibleRows.value.length
@@ -64,14 +82,30 @@ function commit(next: Set<string>) {
   emitSelected()
 }
 
+function onCheckboxPointerDown(e: MouseEvent) {
+  checkboxShiftDown = e.shiftKey
+  if (e.shiftKey) e.preventDefault()
+}
+
 function toggle(id: string, on: boolean) {
-  const next = new Set(selected.value)
-  if (on) next.add(id)
-  else next.delete(id)
-  commit(next)
+  const idx = visibleRows.value.findIndex((r) => r.id === id)
+  const useShift = checkboxShiftDown
+  checkboxShiftDown = false
+  if (idx < 0) {
+    const next = new Set(selected.value)
+    if (on) next.add(id)
+    else next.delete(id)
+    commit(next)
+    return
+  }
+  const ids = visibleRows.value.map((r) => r.id)
+  const res = applyCheckboxClick(ids, selected.value, anchorIndex, idx, on, useShift)
+  anchorIndex = res.anchor
+  commit(res.selected)
 }
 
 function toggleAll() {
+  anchorIndex = null
   if (allSelected.value) {
     commit(new Set())
     return
@@ -80,10 +114,12 @@ function toggleAll() {
 }
 
 function selectAll() {
+  anchorIndex = null
   commit(new Set(visibleRows.value.map((r) => r.id)))
 }
 
 function invert() {
+  anchorIndex = null
   const next = new Set<string>()
   for (const r of visibleRows.value) {
     if (!selected.value.has(r.id)) next.add(r.id)
@@ -92,6 +128,7 @@ function invert() {
 }
 
 function clearSelection() {
+  anchorIndex = null
   commit(new Set())
 }
 
@@ -107,15 +144,50 @@ function onKeydown(e: KeyboardEvent) {
   selectAll()
 }
 
-// ---------------- 鼠标框选 ----------------
+// ---------------- 鼠标框选（带可视拖动方框与边缘自动滚动） ----------------
+const DRAG_THRESHOLD = 4
+const AUTO_SCROLL_EDGE = 28
+const AUTO_SCROLL_SPEED = 14
+
 const dragging = ref(false)
-const dragStartY = ref(0)
+const didDrag = ref(false)
+const marqueeBox = ref<RectBox | null>(null)
+
+let startClientX = 0
+let startClientY = 0
+/** 起点相对表格内容顶部的 Y 偏移（含 scrollTop），滚屏时选框起点仍锚定在原行 */
+let startContentY = 0
+let lastClientX = 0
+let lastClientY = 0
+let lastDragEndAt = 0
+let autoScrollRaf = 0
 let dragBase = new Set<string>()
+/** 按下时命中的行下标与修饰键：若未触发拖拽则在松手时按 Windows 规则提交单/Ctrl 点击 */
+let downRowIdx = -1
+let downCtrl = false
+let downShift = false
+
+function getScrollWrap(): HTMLElement | null {
+  return wrapRef.value?.querySelector<HTMLElement>('.el-scrollbar__wrap') ?? null
+}
+
+/** 表格主体可视区（不含表头与滚动条），选框严格裁切在它内部 */
+function getBodyBounds(): Bounds | null {
+  const scroll = getScrollWrap()
+  if (!scroll) return null
+  const r = scroll.getBoundingClientRect()
+  return {
+    left: r.left,
+    top: r.top,
+    right: r.left + scroll.clientWidth,
+    bottom: r.top + scroll.clientHeight,
+  }
+}
 
 /**
  * 由屏幕坐标定位行号。
  * el-table 渲染的 tbody tr 不带 data-row-key 属性，
- * 因此按 DOM 顺序索引再映射到 visibleRows。
+ * 因此按 DOM 顺序索引再映射到 renderedRows。
  */
 function rowIndexAt(clientY: number): number {
   const rows = wrapRef.value?.querySelectorAll<HTMLElement>('tbody tr')
@@ -127,7 +199,7 @@ function rowIndexAt(clientY: number): number {
   return -1
 }
 
-/** 拖拽区间内的行索引范围（含端点，自动处理上下方向） */
+/** 与纵向区间 [y1, y2] 相交的行索引范围（含端点，自动处理上下方向） */
 function rowRange(y1: number, y2: number): [number, number] {
   const lo = Math.min(y1, y2)
   const hi = Math.max(y1, y2)
@@ -137,8 +209,7 @@ function rowRange(y1: number, y2: number): [number, number] {
   let last = -1
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i].getBoundingClientRect()
-    const mid = r.top + r.height / 2
-    if (mid >= lo && mid <= hi) {
+    if (r.bottom >= lo && r.top <= hi) {
       if (first < 0) first = i
       last = i
     }
@@ -146,48 +217,187 @@ function rowRange(y1: number, y2: number): [number, number] {
   return [first, last]
 }
 
-function onMouseDown(e: MouseEvent) {
-  // 只处理表格主体内的左键拖拽；点到复选框/表头/横向滚动条就交给原生行为
-  if (e.button !== 0 || props.disabled) return
-  const target = e.target as HTMLElement
-  if (target.closest('.el-checkbox') || target.closest('th') || target.closest('.el-table__header')) {
-    return
+function updateDragSelection() {
+  const wrap = wrapRef.value
+  const scroll = getScrollWrap()
+  const body = getBodyBounds()
+  if (!wrap || !scroll || !body) return
+
+  const anchorScreenY = startContentY - scroll.scrollTop + body.top
+
+  if (didDrag.value) {
+    marqueeBox.value = computeMarqueeBox(
+      startClientX,
+      anchorScreenY,
+      lastClientX,
+      lastClientY,
+      wrap.getBoundingClientRect(),
+      body,
+    )
   }
-  const idx = rowIndexAt(e.clientY)
-  if (idx < 0) return
 
-  dragging.value = true
-  dragStartY.value = e.clientY
-  // Ctrl 拖拽 = 在原选择上追加；否则从这次拖拽重新开始
-  dragBase = e.ctrlKey || e.metaKey ? new Set(selected.value) : new Set()
-  applyDrag(e.clientY)
-  document.body.style.userSelect = 'none'
-}
-
-function applyDrag(clientY: number) {
-  const [first, last] = rowRange(dragStartY.value, clientY)
-  if (first < 0) return
-
-  // DOM 行序与 renderedRows 一一对应（el-table 按 :data 顺序渲染）
+  const [first, last] = rowRange(anchorScreenY, lastClientY)
   const next = new Set(dragBase)
-  for (let i = first; i <= last; i++) {
-    const row = renderedRows.value[i]
-    if (row) next.add(row.id)
+  if (first >= 0) {
+    // DOM 行序与 renderedRows 一一对应（el-table 按 :data 顺序渲染）
+    for (let i = first; i <= last; i++) {
+      const row = renderedRows.value[i]
+      if (row) next.add(row.id)
+    }
   }
   // 拖拽过程中不 emit：一次拖拽会触发几十次 mousemove，
   // 每次都往上抛会让父组件的选择计数持续重渲染。
   selected.value = next
 }
 
+function stopAutoScroll() {
+  if (autoScrollRaf) {
+    window.cancelAnimationFrame(autoScrollRaf)
+    autoScrollRaf = 0
+  }
+}
+
+function stepAutoScroll() {
+  autoScrollRaf = 0
+  if (!dragging.value || !didDrag.value) return
+  const scroll = getScrollWrap()
+  const body = getBodyBounds()
+  if (!scroll || !body) return
+
+  let delta = 0
+  if (lastClientY < body.top + AUTO_SCROLL_EDGE) {
+    delta = -AUTO_SCROLL_SPEED
+  } else if (lastClientY > body.bottom - AUTO_SCROLL_EDGE) {
+    delta = AUTO_SCROLL_SPEED
+  }
+  if (delta === 0) return
+
+  const prev = scroll.scrollTop
+  scroll.scrollTop += delta
+  if (scroll.scrollTop !== prev) {
+    updateDragSelection()
+    autoScrollRaf = window.requestAnimationFrame(stepAutoScroll)
+  }
+}
+
+function ensureAutoScroll() {
+  if (autoScrollRaf || !didDrag.value) return
+  const body = getBodyBounds()
+  if (!body) return
+  if (
+    lastClientY < body.top + AUTO_SCROLL_EDGE ||
+    lastClientY > body.bottom - AUTO_SCROLL_EDGE
+  ) {
+    autoScrollRaf = window.requestAnimationFrame(stepAutoScroll)
+  }
+}
+
+function onMouseDown(e: MouseEvent) {
+  // 只处理表格主体内的左键点击/拖拽；点到复选框/表头/滚动条就交给原生行为
+  if (e.button !== 0 || props.disabled || !renderedRows.value.length) return
+  const target = e.target as HTMLElement
+  if (
+    target.closest('.el-checkbox') ||
+    target.closest('th') ||
+    target.closest('.el-table__header') ||
+    target.closest('.el-scrollbar__bar')
+  ) {
+    return
+  }
+  const scroll = getScrollWrap()
+  const body = getBodyBounds()
+  if (!scroll || !body) return
+  if (
+    e.clientX < body.left ||
+    e.clientX > body.right ||
+    e.clientY < body.top ||
+    e.clientY > body.bottom
+  ) {
+    return
+  }
+
+  const hitIdx = rowIndexAt(e.clientY)
+  const ctrl = e.ctrlKey || e.metaKey
+  const shift = e.shiftKey
+
+  // Shift+点击行：严格按 Windows 资源管理器规则选中 [anchor..hitIdx] 首尾区间
+  if (shift && hitIdx >= 0) {
+    e.preventDefault()
+    const ids = visibleRows.value.map((r) => r.id)
+    const res = applyRowClick(ids, selected.value, anchorIndex, hitIdx, { shift: true, ctrl })
+    anchorIndex = res.anchor
+    commit(res.selected)
+    return
+  }
+
+  dragging.value = true
+  didDrag.value = false
+  marqueeBox.value = null
+  startClientX = e.clientX
+  startClientY = e.clientY
+  lastClientX = e.clientX
+  lastClientY = e.clientY
+  startContentY = e.clientY - body.top + scroll.scrollTop
+  downRowIdx = hitIdx
+  downCtrl = ctrl
+  downShift = shift
+
+  // Ctrl 拖拽 = 在原选择上追加；普通拖拽 = 重新开始
+  dragBase = ctrl ? new Set(selected.value) : new Set()
+  if (hitIdx >= 0 && !ctrl) {
+    // 普通点击立刻高亮该行并更新锚点（如果继续拖动则无缝展开成框选）
+    const ids = visibleRows.value.map((r) => r.id)
+    const res = applyRowClick(ids, selected.value, anchorIndex, hitIdx, {
+      shift: false,
+      ctrl: false,
+    })
+    anchorIndex = res.anchor
+    selected.value = res.selected
+  }
+  document.body.style.userSelect = 'none'
+}
+
 function onMouseMove(e: MouseEvent) {
   if (!dragging.value) return
   e.preventDefault()
-  applyDrag(e.clientY)
+  lastClientX = e.clientX
+  lastClientY = e.clientY
+  if (!didDrag.value && Math.hypot(e.clientX - startClientX, e.clientY - startClientY) >= DRAG_THRESHOLD) {
+    didDrag.value = true
+  }
+  if (didDrag.value) {
+    updateDragSelection()
+    ensureAutoScroll()
+  }
 }
 
-function onMouseUp() {
+function finishDrag() {
   if (!dragging.value) return
+  const dragged = didDrag.value
+  if (dragged) {
+    lastDragEndAt = Date.now()
+    if (downRowIdx >= 0) anchorIndex = downRowIdx
+  } else if (downRowIdx >= 0 && downCtrl && !downShift) {
+    // Ctrl+单击（无拖动）：按 Windows 规则切换该行选中态并更新锚点
+    const ids = visibleRows.value.map((r) => r.id)
+    const res = applyRowClick(ids, selected.value, anchorIndex, downRowIdx, {
+      shift: false,
+      ctrl: true,
+    })
+    anchorIndex = res.anchor
+    selected.value = res.selected
+  } else if (downRowIdx < 0 && !downCtrl) {
+    // 点击空白处取消选择
+    anchorIndex = null
+    selected.value = new Set()
+  }
+  stopAutoScroll()
   dragging.value = false
+  didDrag.value = false
+  marqueeBox.value = null
+  downRowIdx = -1
+  downCtrl = false
+  downShift = false
   document.body.style.userSelect = ''
   emitSelected()
 }
@@ -195,17 +405,20 @@ function onMouseUp() {
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('mousemove', onMouseMove)
-  window.addEventListener('mouseup', onMouseUp)
+  window.addEventListener('mouseup', finishDrag)
+  window.addEventListener('blur', finishDrag)
   // 滚到底部附近就追加一批行
-  const body = wrapRef.value?.querySelector<HTMLElement>('.el-scrollbar__wrap')
+  const body = getScrollWrap()
   body?.addEventListener('scroll', onScroll, { passive: true })
 })
 
 onUnmounted(() => {
+  stopAutoScroll()
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('mousemove', onMouseMove)
-  window.removeEventListener('mouseup', onMouseUp)
-  const body = wrapRef.value?.querySelector<HTMLElement>('.el-scrollbar__wrap')
+  window.removeEventListener('mouseup', finishDrag)
+  window.removeEventListener('blur', finishDrag)
+  const body = getScrollWrap()
   body?.removeEventListener('scroll', onScroll)
   document.body.style.userSelect = ''
 })
@@ -219,19 +432,28 @@ function onScroll(e: Event) {
   renderLimit.value = Math.min(visibleRows.value.length, renderLimit.value + RENDER_STEP)
 }
 
-// 过滤变化：把不可见行移出选择
-watch(typeFilter, () => {
-  if (!selected.value.size) return
+// 过滤或搜索变化：把不可见行移出选择，并把渲染窗口回到初始步长
+watch([typeFilter, () => props.search ?? ''], () => {
+  renderLimit.value = RENDER_STEP
+  anchorIndex = null
+  if (props.disabled || !selected.value.size) return
   const keep = new Set(visibleRows.value.map((r) => r.id))
   const kept = new Set([...selected.value].filter((id) => keep.has(id)))
   if (kept.size === selected.value.size) return
   commit(kept)
 })
 
+watch(
+  () => visibleRows.value.length,
+  (n) => emit('update:visible-count', n),
+  { immediate: true },
+)
+
 // 数据被整体替换（重新抓取/清空）时复位选择与渲染窗口
 watch(
   () => props.rows,
   () => {
+    anchorIndex = null
     if (selected.value.size) commit(new Set())
     renderLimit.value = RENDER_STEP
   },
@@ -245,7 +467,40 @@ watch(visibleRows, (rows) => {
   }
 })
 
-defineExpose({ selectAll, invert, clearSelection })
+defineExpose({
+  selectAll,
+  invert,
+  clearSelection,
+  getVisibleRows: () => visibleRows.value,
+})
+
+/**
+ * 双击预览。
+ *
+ * 不用 el-table 的 row-dblclick：它在拖拽框选结束时也会触发一次
+ * （mousedown → 拖 → mouseup 被识别成双击序列），用户框选完就莫名其妙
+ * 弹浏览器。改为自行判定「两次点击落在同一行且间隔够短且没拖动过」。
+ */
+let lastClickAt = 0
+let lastClickId = ''
+
+function onRowClick(row: TaskRow, _col: unknown, e?: MouseEvent) {
+  // Shift / Ctrl 多选操作绝不触发双击预览
+  if (e && (e.shiftKey || e.ctrlKey || e.metaKey)) return
+  const now = Date.now()
+  // 框选刚松手时浏览器紧跟着派发一次 click，忽略它避免误触双击预览
+  if (now - lastDragEndAt < 120) return
+  const same = row.id === lastClickId && now - lastClickAt < 400
+  lastClickAt = now
+  lastClickId = row.id
+  // 拖拽过程中不触发：拖完松手不该顺手打开浏览器
+  if (!same || dragging.value) return
+  lastClickId = ''
+  emit('preview', row)
+}
+function onRowContextMenu(row: TaskRow) {
+  emit('row-contextmenu', row)
+}
 </script>
 
 <template>
@@ -257,7 +512,10 @@ defineExpose({ selectAll, invert, clearSelection })
       border
       stripe
       row-key="id"
-      :empty-text="rows.length ? '当前类型过滤下没有作品' : '还没有作品，先获取一次'"
+      class="task-table"
+      :empty-text="emptyText"
+      @row-click="onRowClick"
+      @row-contextmenu="onRowContextMenu"
     >
       <!-- 自建复选框列：不用 type="selection"。
            内置 selection 需要逐行 toggleRowSelection，几千行时全选会卡死。 -->
@@ -274,6 +532,7 @@ defineExpose({ selectAll, invert, clearSelection })
           <el-checkbox
             :model-value="selected.has(row.id)"
             :disabled="disabled"
+            @mousedown.capture="onCheckboxPointerDown"
             @change="(v: any) => toggle(row.id, !!v)"
           />
         </template>
@@ -320,15 +579,42 @@ defineExpose({ selectAll, invert, clearSelection })
         </template>
       </el-table-column>
     </el-table>
+
+    <div
+      v-if="marqueeBox"
+      class="marquee-box"
+      :style="{
+        left: `${marqueeBox.left}px`,
+        top: `${marqueeBox.top}px`,
+        width: `${marqueeBox.width}px`,
+        height: `${marqueeBox.height}px`,
+      }"
+    />
   </div>
 </template>
 
 <style scoped>
 .table-wrap {
+  position: relative;
   flex: 1;
   min-height: 0;
   /* 拖拽框选时不要选中文本 */
   user-select: none;
+}
+
+.marquee-box {
+  position: absolute;
+  pointer-events: none;
+  z-index: 20;
+  border: 1px solid #409eff;
+  background: rgba(64, 158, 255, 0.14);
+  border-radius: 2px;
+  box-sizing: border-box;
+}
+
+/* 双击可预览：行上给出手型光标做提示 */
+.task-table :deep(.el-table__body tr) {
+  cursor: pointer;
 }
 
 .type-header {

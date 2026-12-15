@@ -150,12 +150,16 @@ pub struct UrlList {
 pub struct PlayAddr {
     #[serde(default, deserialize_with = "null_to_default")]
     pub url_list: Vec<String>,
+    #[serde(default)]
+    pub data_size: u64,
 }
 
 #[derive(Debug, Deserialize, Default, Clone)]
 pub struct BitRate {
     #[serde(default)]
     pub bit_rate: i64,
+    #[serde(default)]
+    pub is_h265: i32,
     #[serde(default)]
     pub play_addr: PlayAddr,
 }
@@ -172,6 +176,8 @@ pub struct VideoInfo {
     pub duration: i64,
     #[serde(default)]
     pub play_addr: Option<PlayAddr>,
+    #[serde(default)]
+    pub play_addr_h264: Option<PlayAddr>,
 }
 
 #[derive(Debug, Deserialize, Default, Clone)]

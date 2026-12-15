@@ -7,6 +7,12 @@ const router = createRouter({
   routes: [
     { path: '/', name: 'download', component: DownloadView, meta: { title: '下载' } },
     {
+      path: '/downloaded',
+      name: 'downloaded',
+      component: () => import('@/views/DownloadedView.vue'),
+      meta: { title: '已下载' },
+    },
+    {
       path: '/settings',
       name: 'settings',
       component: () => import('@/views/SettingsView.vue'),

@@ -7,8 +7,9 @@
 //! 命中后的行为按当前设置执行：目标位置不同就移动（等价于改名/换目录），
 //! 这才是「开关合集目录 / 日期前缀后不重新下载」的实现方式。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use reqwest::Client;
 
@@ -16,6 +17,7 @@ use reqwest::Client;
 pub async fn remote_size(client: &Client, url: &str, cookie: &str) -> Option<u64> {
     let mut req = client
         .head(url)
+        .timeout(Duration::from_secs(10))
         .header("User-Agent", crate::douyin::api::UA)
         .header("Referer", "https://www.douyin.com/");
     if !cookie.is_empty() {
@@ -35,12 +37,24 @@ pub async fn remote_size(client: &Client, url: &str, cookie: &str) -> Option<u64
         .filter(|n| *n > 0)
 }
 
+/// 路径归一化键：Windows 上大小写不敏感，统一小写比对。
+fn path_key(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
 /// 复用索引：记忆「本次已见过的 (目录, 大小) → 路径」。
 pub struct ReuseIndex {
     /// (用户目录, 文件大小) → 路径
     by_size: HashMap<(PathBuf, u64), PathBuf>,
     /// 任务描述 → 落盘路径（同一批次内后续判断）
     by_desc: HashMap<String, PathBuf>,
+    /// 已归属给本批次「已存在跳过」任务的受保护路径：绝不能被其它任务当成可复用文件移走。
+    protected: HashSet<String>,
 }
 
 impl ReuseIndex {
@@ -48,7 +62,34 @@ impl ReuseIndex {
         Self {
             by_size: HashMap::new(),
             by_desc: HashMap::new(),
+            protected: HashSet::new(),
         }
+    }
+
+    /// 构造带受保护路径集合的索引（本批次已存在的文件不允许被复用逻辑移走）。
+    pub fn with_protected<I>(paths: I) -> Self
+    where
+        I: IntoIterator<Item = PathBuf>,
+    {
+        let mut idx = Self::new();
+        for p in paths {
+            idx.protected.insert(path_key(&p));
+        }
+        idx
+    }
+
+    /// 确保 `user_dir` 已完成扫描，返回该目录下是否至少存在一个可复用候选文件。
+    ///
+    /// 用于避免全新目录（或空目录）对每个无 `data_size` 任务白白发起 `HEAD` 请求。
+    pub fn ensure_scanned_has_candidates(&mut self, user_dir: &Path) -> bool {
+        let scan_key = format!("scanned:{}", user_dir.display());
+        if !self.by_desc.contains_key(&scan_key) {
+            if user_dir.exists() {
+                self.scan(user_dir);
+            }
+            self.by_desc.insert(scan_key, PathBuf::new());
+        }
+        self.by_size.keys().any(|(d, _)| d == user_dir)
     }
 
     /// 在指定目录（含子目录）里找大小完全相同的文件。
@@ -65,25 +106,23 @@ impl ReuseIndex {
 
         // 先查已登记的
         if let Some(p) = self.by_size.get(&key).cloned() {
-            if p.exists() {
-                self.by_size.remove(&key);
+            self.by_size.remove(&key);
+            if p.exists() && !self.protected.contains(&path_key(&p)) {
                 return Some(p);
             }
-            self.by_size.remove(&key);
         }
 
         // 首次见到这个目录：扫一遍登记
         let scan_key = format!("scanned:{}", user_dir.display());
         if !self.by_desc.contains_key(&scan_key) {
-            self.scan(user_dir);
+            if user_dir.exists() {
+                self.scan(user_dir);
+            }
             self.by_desc.insert(scan_key, PathBuf::new());
         }
         // 认领：取出即删除
-        let hit = self.by_size.get(&key).cloned();
-        if hit.is_some() {
-            self.by_size.remove(&key);
-        }
-        hit.filter(|p| p.exists())
+        let hit = self.by_size.remove(&key);
+        hit.filter(|p| p.exists() && !self.protected.contains(&path_key(p)))
     }
 
     fn scan(&mut self, root: &Path) {
@@ -101,6 +140,9 @@ impl ReuseIndex {
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 // 半成品与标记文件不参与复用
                 if name.ends_with(".tmp") || name.starts_with('.') {
+                    continue;
+                }
+                if self.protected.contains(&path_key(&p)) {
                     continue;
                 }
                 if let Ok(meta) = std::fs::metadata(&p) {

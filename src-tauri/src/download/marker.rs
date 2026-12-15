@@ -56,13 +56,32 @@ pub fn belongs_to(user_dir: &Path, sec_uid: &str) -> bool {
 /// 用于「昵称变了、按新目录名找不到旧目录」：
 /// 逐个扫描同级目录的标记文件，命中就复用旧目录。
 pub fn find_user_dir(root: &Path, sec_uid: &str) -> Option<PathBuf> {
+    find_user_dir_with_suffix(root, sec_uid, "")
+}
+
+/// 在 root 下的同级目录里按 `sec_user_id` + 模式目录后缀（`""` / `"-like"` / `"-collect"`）
+/// 找出对应的旧目录，防止主页模式误命中 `-like` 或 `-collect` 目录。
+pub fn find_user_dir_with_suffix(
+    root: &Path,
+    sec_uid: &str,
+    folder_suffix: &str,
+) -> Option<PathBuf> {
     let target = path_for(Path::new(""), sec_uid)?;
     let marker_name = target.file_name()?.to_os_string();
 
     let rd = std::fs::read_dir(root).ok()?;
     for e in rd.flatten() {
         let p = e.path();
-        if p.is_dir() && p.join(&marker_name).exists() {
+        if !p.is_dir() {
+            continue;
+        }
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let suffix_ok = if folder_suffix.is_empty() {
+            !name.ends_with("-like") && !name.ends_with("-collect")
+        } else {
+            name.ends_with(folder_suffix)
+        };
+        if suffix_ok && p.join(&marker_name).exists() {
             return Some(p);
         }
     }

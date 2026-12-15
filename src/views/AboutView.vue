@@ -8,7 +8,7 @@ import { api } from '@/api/ipc'
 const version = ref('')
 
 onMounted(async () => {
-  version.value = await api.appVersion().catch(() => '4.0.0')
+  version.value = await api.appVersion().catch(() => '4.1.10')
 })
 
 const links = [
@@ -35,7 +35,7 @@ function openLink(url: string) {
         <div class="badges">
           <img
             alt="version"
-            src="https://img.shields.io/badge/version-4.0-409eff?style=flat-square"
+            src="https://img.shields.io/badge/version-4.1-409eff?style=flat-square"
           />
           <img
             alt="platform"

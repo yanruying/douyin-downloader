@@ -15,37 +15,82 @@ fn md5_short(s: &str) -> String {
     format!("{:x}", h.finalize())[..8].to_string()
 }
 
+/// 从 URL 里取一个查询参数的值。
+fn query_param(url: &str, key: &str) -> Option<String> {
+    let pat = format!("{key}=");
+    let start = url.find(&pat)? + pat.len();
+    let rest = &url[start..];
+    let end = rest.find('&').unwrap_or(rest.len());
+    let v = &rest[..end];
+    if v.is_empty() {
+        None
+    } else {
+        Some(v.to_string())
+    }
+}
+
 /// 从 bit_rate 的 url_list 里挑出「可复用的 play 链接」。
 ///
 /// 抖音的 url_list 一般是三条：前两条是 CDN 直链（会过期、带一堆签名参数），
 /// 最后一条形如 `https://www.douyin.com/aweme/v1/play/?video_id=…&file_id=…`，
-/// 只有它含 video_id / file_id —— 导出直链必须用这一条。
+/// 只有它含 video_id —— 导出直链与预览都用这一条。
 /// 优先取「第一个含 video_id 的」而非固定下标：该列表长度不固定。
+///
+/// 返回时统一拼成 `play/?video_id=…&file_id=…`：`file_id` 锁定了 bit_rate
+/// 里选中的那个清晰度，丢掉它服务端会自行挑一个，可能不是最高码率；
+/// 其余参数（line / sign / is_play_url / source …）都依赖签名或会话，留着反而
+/// 会失效，所以全部丢弃。
 fn best_play_url(v: &VideoInfo) -> Option<String> {
     let best = v.bit_rate.iter().max_by_key(|b| b.bit_rate)?;
-    // 优先带 video_id 的
-    if let Some(u) = best
+    let vid = best
         .play_addr
         .url_list
         .iter()
-        .find(|u| u.contains("video_id=") && u.contains("file_id="))
-    {
-        return Some(u.clone());
-    }
-    // 退而求其次：取最后一条
-    best.play_addr.url_list.last().cloned()
+        .find_map(|u| query_param(u, "video_id"))?;
+    let fid = best
+        .play_addr
+        .url_list
+        .iter()
+        .find_map(|u| query_param(u, "file_id"));
+    return Some(match fid {
+        Some(fid) => format!("https://www.douyin.com/aweme/v1/play/?video_id={vid}&file_id={fid}"),
+        None => format!("https://www.douyin.com/aweme/v1/play/?video_id={vid}"),
+    });
 }
 
-fn best_bitrate_url(v: &VideoInfo) -> Option<String> {
+fn best_bitrate(v: &VideoInfo) -> Option<(String, u64)> {
     if let Some(best) = v.bit_rate.iter().max_by_key(|b| b.bit_rate) {
         if let Some(u) = best.play_addr.url_list.first() {
-            return Some(u.clone());
+            return Some((u.clone(), best.play_addr.data_size));
         }
     }
     // 兜底只在确实没有任何码率信息时使用。
     // 注意：图集作品的 video 字段里带的往往是背景音乐（.mp3），
     // 直接取 play_addr 会把音乐当成视频下载。
     None
+}
+
+/// 软件内弹窗预览优先挑 H.264 最高码率档（其次 `play_addr_h264`，最后退回原地址）。
+///
+/// 4K/HDR 档通常是 H.265（ByteVC1），未安装系统 HEVC 扩展的 Windows 机器在 WebView2 里
+/// 会出现「有声音没画面」；实际下载仍走 `url` 的最高码率，仅预览优先 H.264。
+fn best_preview_url(v: &VideoInfo) -> Option<String> {
+    if let Some(h264) = v
+        .bit_rate
+        .iter()
+        .filter(|b| b.is_h265 == 0 && !b.play_addr.url_list.is_empty())
+        .max_by_key(|b| b.bit_rate)
+    {
+        if let Some(u) = h264.play_addr.url_list.first() {
+            return Some(u.clone());
+        }
+    }
+    if let Some(pa) = &v.play_addr_h264 {
+        if let Some(u) = pa.url_list.first().filter(|s| !s.is_empty()) {
+            return Some(u.clone());
+        }
+    }
+    best_bitrate(v).map(|(u, _)| u)
 }
 
 /// 这个 video 字段是不是「真视频」。
@@ -140,9 +185,10 @@ pub fn parse_aweme(value: &serde_json::Value, owner: &Owner) -> Vec<TaskRow> {
     //    图集的 images 非空就说明这是图集，其顶层 video 是背景音乐。
     let is_album = a.images.as_ref().is_some_and(|v| !v.is_empty());
     if let Some(v) = &a.video {
-        if let Some(url) = best_bitrate_url(v) {
+        if let Some((url, data_size)) = best_bitrate(v) {
             // 图集的 video 字段装的是 BGM，不能当视频下载
             let play_url = best_play_url(v).unwrap_or_else(|| url.clone());
+            let preview_url = best_preview_url(v).unwrap_or_else(|| url.clone());
             if !is_album || is_real_video(v, &url) {
                 let ext = extension_from_url(&url, ".mp4");
                 rows.push(TaskRow {
@@ -158,8 +204,10 @@ pub fn parse_aweme(value: &serde_json::Value, owner: &Owner) -> Vec<TaskRow> {
                     url_hash: md5_short(&url),
                     url,
                     play_url,
+                    preview_url,
                     ext,
                     is_image: false,
+                    data_size,
                 });
             }
         }
@@ -173,9 +221,14 @@ pub fn parse_aweme(value: &serde_json::Value, owner: &Owner) -> Vec<TaskRow> {
             // 2a. 实况图：有 video.bit_rate
             if let Some(v) = &img.video {
                 if !v.bit_rate.is_empty() {
-                    if let Some(url) = best_bitrate_url(v) {
+                    if let Some((url, data_size)) = best_bitrate(v) {
                         live_idx += 1;
                         let ext = extension_from_url(&url, ".mp4");
+                        // 实况图本质也是视频：预览与导出直链要和普通视频走同一套规则
+                        // （拼 play/?video_id=…&file_id=…），否则拿到的是会过期、
+                        // 且带 Referer 防盗链的裸 CDN 直链，浏览器裸开 403。
+                        let play_url = best_play_url(v).unwrap_or_else(|| url.clone());
+                        let preview_url = best_preview_url(v).unwrap_or_else(|| url.clone());
                         rows.push(TaskRow {
                             id: make_id(&aweme_id, &mut seq),
                             aweme_id: aweme_id.clone(),
@@ -187,10 +240,12 @@ pub fn parse_aweme(value: &serde_json::Value, owner: &Owner) -> Vec<TaskRow> {
                             mix: mix_clean.clone().unwrap_or_default(),
                             kind: "live".into(),
                             url_hash: md5_short(&url),
-                            play_url: url.clone(),
+                            play_url,
+                            preview_url,
                             url,
                             ext,
                             is_image: true,
+                            data_size,
                         });
                     }
                     continue; // 互斥：有实况就不取静态图
@@ -213,9 +268,11 @@ pub fn parse_aweme(value: &serde_json::Value, owner: &Owner) -> Vec<TaskRow> {
                         kind: "image".into(),
                         url_hash: md5_short(url),
                         play_url: url.clone(),
+                        preview_url: url.clone(),
                         url: url.clone(),
                         ext,
                         is_image: true,
+                        data_size: 0,
                     });
                 }
             }
@@ -304,8 +361,8 @@ mod tests {
             "video": {
                 "duration": 15000,
                 "bit_rate": [
-                    {"bit_rate": 500, "play_addr": {"url_list": ["https://cdn/low.mp4"]}},
-                    {"bit_rate": 2000, "play_addr": {"url_list": ["https://cdn/high.mp4", "https://cdn/high2.mp4"]}}
+                    {"bit_rate": 500, "play_addr": {"url_list": ["https://cdn/low.mp4"], "data_size": 1000}},
+                    {"bit_rate": 2000, "play_addr": {"url_list": ["https://cdn/high.mp4", "https://cdn/high2.mp4"], "data_size": 564608}}
                 ]
             },
             "mix_info": {"mix_name": "合集/第一季"},
@@ -330,6 +387,7 @@ mod tests {
         let rows = parse_aweme(&video_fixture(), &Owner::default());
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].url, "https://cdn/high.mp4");
+        assert_eq!(rows[0].data_size, 564608);
         assert_eq!(rows[0].kind, "video");
         assert!(!rows[0].is_image);
         assert_eq!(rows[0].ext, ".mp4");
@@ -337,6 +395,33 @@ mod tests {
         // 日期按本地时区格式化，只断言形状（避免依赖运行机器时区）
         assert_eq!(rows[0].date.len(), 10, "date={}", rows[0].date);
         assert_eq!(rows[0].date.matches('-').count(), 2);
+    }
+
+    #[test]
+    fn play_url_keeps_only_video_and_file_id() {
+        // 原始 play 地址带一堆签名/线路参数（line/sign/is_play_url/source），
+        // 这些会随会话失效，也让部分作品 403；只拼 video_id + file_id。
+        let v = serde_json::json!({
+            "aweme_id": "7300000000000000003",
+            "desc": "带 play 地址的视频",
+            "create_time": 1704153600i64,
+            "video": {
+                "duration": 12000,
+                "bit_rate": [{
+                    "bit_rate": 1800,
+                    "play_addr": {"url_list": [
+                        "https://v26-web.douyinvod.com/x/video.mp4?a=1",
+                        "https://www.douyin.com/aweme/v1/play/?video_id=v0200fg10000abc&file_id=deadbeef&line=0&sign=xyz&is_play_url=1&source=PackSourceEnum_PUBLISH"
+                    ]}
+                }]
+            }
+        });
+        let rows = parse_aweme(&v, &Owner::default());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].play_url,
+            "https://www.douyin.com/aweme/v1/play/?video_id=v0200fg10000abc&file_id=deadbeef"
+        );
     }
 
     #[test]
@@ -383,6 +468,34 @@ mod tests {
         assert_eq!(rows[1].url, "https://cdn/live.mp4");
         assert_eq!(rows[1].kind, "live");
         assert_eq!(rows[1].desc, "图集_live1");
+    }
+
+    #[test]
+    fn live_photo_uses_play_url_like_video() {
+        // 实况图本质也是视频，预览/导出要用 play 链接而不是裸 CDN 直链
+        let v = serde_json::json!({
+            "aweme_id": "7300000000000000004",
+            "desc": "实况",
+            "create_time": 1704153600i64,
+            "images": [
+                {"url_list": ["https://cdn/a.jpg"], "video": {"bit_rate": [{
+                    "bit_rate": 900,
+                    "play_addr": {"url_list": [
+                        "https://v26-web.douyinvod.com/x/live.mp4",
+                        "https://www.douyin.com/aweme/v1/play/?video_id=vlive01&file_id=flive01&line=0&sign=zzz"
+                    ]}
+                }]}}
+            ]
+        });
+        let rows = parse_aweme(&v, &Owner::default());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "live");
+        assert_eq!(
+            rows[0].play_url,
+            "https://www.douyin.com/aweme/v1/play/?video_id=vlive01&file_id=flive01"
+        );
+        // 下载仍用裸 CDN 直链（带 Referer 才能下）
+        assert!(rows[0].url.contains("douyinvod.com"));
     }
 
     #[test]
@@ -434,5 +547,25 @@ mod tests {
         let rows = parse_aweme(&f, &Owner::default());
         assert_eq!(rows[0].desc.chars().count(), 200);
         assert!(!rows[0].desc.contains("......"));
+    }
+
+    #[test]
+    fn preview_url_prefers_h264_while_download_keeps_highest_bitrate() {
+        let v = serde_json::json!({
+            "aweme_id": "7300000000000000009",
+            "desc": "4K HDR",
+            "create_time": 1704153600i64,
+            "video": {
+                "duration": 10000,
+                "bit_rate": [
+                    {"bit_rate": 2900000, "is_h265": 1, "play_addr": {"url_list": ["https://cdn/4k_h265.mp4"], "data_size": 4000000}},
+                    {"bit_rate": 1400000, "is_h265": 0, "play_addr": {"url_list": ["https://cdn/1080_h264.mp4"], "data_size": 1800000}}
+                ]
+            }
+        });
+        let rows = parse_aweme(&v, &Owner::default());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].url, "https://cdn/4k_h265.mp4", "下载仍取最高码率");
+        assert_eq!(rows[0].preview_url, "https://cdn/1080_h264.mp4", "内嵌预览优先 H.264 防黑屏");
     }
 }

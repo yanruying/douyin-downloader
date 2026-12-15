@@ -25,8 +25,13 @@ pub const EV_FETCH_DONE: &str = "fetch:done";
 /// 抓取开始后、分页之前就推送用户名：状态栏需要它
 pub const EV_PROFILE_FETCHING: &str = "fetch:profile";
 pub const EV_DOWNLOAD_DONE: &str = "download:done";
+pub const EV_DOWNLOAD_ITEMS: &str = "download:items";
 pub const EV_COOKIE: &str = "cookie:status";
 pub const EV_PROFILE: &str = "auth:profile";
+/// 账号列表变化（登录/切换/删除/状态复查后推送整份列表）
+pub const EV_ACCOUNTS: &str = "auth:accounts";
+/// 关注列表更新完成
+pub const EV_FOLLOWING: &str = "following:update";
 
 fn log(app: &AppHandle, level: &str, text: impl Into<String>) {
     let _ = app.emit(
@@ -53,6 +58,8 @@ pub struct InitPayload {
     pub legacy_imported: bool,
     pub cookie_status: CookieStatus,
     pub profile: ProfileInfo,
+    /// 已登录账号列表（不含 cookie）
+    pub accounts: Vec<AccountView>,
     /// 四个模式各自的状态（各自独立的列表与进度）
     pub modes: Vec<ModeState>,
 }
@@ -70,45 +77,54 @@ pub async fn init_app(app: AppHandle, state: State<'_, AppState>) -> AppResult<I
             merged.avatar_url = current.avatar_url;
             merged.sec_uid = current.sec_uid;
             merged.close_to_tray = current.close_to_tray;
+            // 旧配置导入后同样要补出账号条目
+            if merged.accounts.is_empty() && !merged.cookie.is_empty() {
+                let p = ProfileInfo {
+                    nickname: merged.nickname.clone(),
+                    unique_id: merged.unique_id.clone(),
+                    avatar_url: merged.avatar_url.clone(),
+                    sec_uid: merged.sec_uid.clone(),
+                };
+                let a = Account::from_profile(&p, merged.cookie.clone(), CookieStatus::Ok);
+                merged.active_account = a.id.clone();
+                merged.accounts.push(a);
+            }
             crate::config::save(&state.app_dir, &merged)?;
             *state.settings.write().unwrap() = merged;
             legacy_imported = true;
         }
     }
 
-    let settings = state.settings_snapshot();
-    let cookie_status = if settings.cookie.is_empty() {
-        CookieStatus::Empty
-    } else {
-        state.douyin.check_cookie(&settings.cookie).await
-    };
-
-    // Cookie 失效就把头像一起清掉，让侧栏回到登录按钮
-    if cookie_status == CookieStatus::Expired || cookie_status == CookieStatus::Empty {
-        if !state.profile_snapshot().avatar_url.is_empty() {
-            state.clear_profile();
-        }
-    }
-
-    // Cookie 有效但本地没缓存头像 → 启动时补拉一次。
-    // 否则通过手动配置 Cookie 登录的用户看不到头像。
-    if cookie_status == CookieStatus::Ok && state.profile_snapshot().avatar_url.is_empty() {
-        match state.douyin.self_profile(&settings.cookie).await {
-            Ok(p) => {
-                if !p.avatar_url.is_empty() {
-                    state.set_profile(p);
-                }
+    // 逐个账号校验，不是只看当前那条：用户可能存了好几个账号，
+    // 侧栏的切换列表需要每一条的状态都是真的。
+    for a in state.accounts() {
+        let status = if a.cookie.is_empty() {
+            CookieStatus::Empty
+        } else {
+            state.douyin.check_cookie(&a.cookie).await
+        };
+        state.set_account_status(&a.id, status);
+        if status == CookieStatus::Ok && a.avatar_url.is_empty() {
+            if let Ok(p) = state.douyin.self_profile(&a.cookie).await {
+                let updated = Account::from_profile(&p, a.cookie.clone(), status);
+                let _ = state.upsert_existing_account(updated);
             }
-            Err(e) => log(&app, "warn", format!("获取账号信息失败: {e}")),
         }
     }
+
+    let cookie_status = state
+        .active_account()
+        .map(|a| a.status)
+        .unwrap_or(CookieStatus::Empty);
 
     let _ = app.emit(EV_COOKIE, cookie_status);
     let profile = state.profile_snapshot();
     let _ = app.emit(EV_PROFILE, profile.clone());
+    let accounts = account_views(&state);
+    let _ = app.emit(EV_ACCOUNTS, accounts.clone());
 
     Ok(InitPayload {
-        settings,
+        settings: state.settings_snapshot(),
         app_dir: state.app_dir.to_string_lossy().to_string(),
         download_base: crate::config::default_download_base()
             .to_string_lossy()
@@ -116,6 +132,7 @@ pub async fn init_app(app: AppHandle, state: State<'_, AppState>) -> AppResult<I
         legacy_imported,
         cookie_status,
         profile,
+        accounts,
         modes: state.all_modes(),
     })
 }
@@ -132,6 +149,18 @@ pub fn save_settings(
     settings: Settings,
 ) -> AppResult<()> {
     let mut s = settings;
+    // 账号列表与当前账号只由账号命令维护。前端拿到的账号视图里没有 cookie，
+    // 回传的 Settings 也就不含 accounts 字段——直接落盘会把所有账号清空。
+    let cur = state.settings_snapshot();
+    s.accounts = cur.accounts;
+    s.active_account = cur.active_account;
+    s.cookie = cur.cookie;
+    s.nickname = cur.nickname;
+    s.unique_id = cur.unique_id;
+    s.avatar_url = cur.avatar_url;
+    s.sec_uid = cur.sec_uid;
+    // 关注列表同理：只由「更新列表」写入，前端回传的旧快照会把它冲掉
+    s.following = cur.following;
     s.threads = s.threads.clamp(1, 8);
     let want_tray = s.close_to_tray;
     state.save_settings(s)?;
@@ -147,12 +176,70 @@ pub fn save_settings(
     Ok(())
 }
 
-// ---------------- Cookie / 登录 ----------------
+// ---------------- 账号 / 登录 ----------------
+
+/// 给前端的账号视图：**不带 cookie**。
+/// cookie 只在 Rust 进程内流转，前端没有任何理由拿到它。
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountView {
+    pub id: String,
+    pub nickname: String,
+    pub unique_id: String,
+    pub avatar_url: String,
+    pub sec_uid: String,
+    pub status: CookieStatus,
+    pub active: bool,
+}
+
+impl AccountView {
+    fn of(a: &Account, active_id: &str) -> Self {
+        Self {
+            id: a.id.clone(),
+            nickname: a.nickname.clone(),
+            unique_id: a.unique_id.clone(),
+            avatar_url: a.avatar_url.clone(),
+            sec_uid: a.sec_uid.clone(),
+            status: a.status,
+            active: a.id == active_id,
+        }
+    }
+}
+
+fn account_views(state: &AppState) -> Vec<AccountView> {
+    let active = state.active_account_id();
+    state
+        .accounts()
+        .iter()
+        .map(|a| AccountView::of(a, &active))
+        .collect()
+}
+
+#[tauri::command]
+pub fn list_accounts(state: State<'_, AppState>) -> Vec<AccountView> {
+    account_views(&state)
+}
 
 #[tauri::command]
 pub async fn open_login(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
+    if state.account_login_busy.load(Ordering::Relaxed) {
+        return Err(AppError::msg("已有账号正在登录，请先完成或取消"));
+    }
+    // 先把可能还在跑的上一次轮询停掉。开窗时会关掉旧窗口、复用同一个 label，
+    // 旧轮询会把新窗口当自己的目标，抢先把还没扫码的会话写进设置。
+    state.login_stop.store(true, Ordering::Relaxed);
+
+    // 打开登录窗之前先清掉抖音域下的 cookie：
+    // 要加的是另一个账号，窗口里残留的 sessionid 会让它一加载 douyin.com
+    // 就回到已经登录过的那个账号，扫码流程根本走不到。
+    // 已登录账号的 cookie 存在 settings 里，清 WebView 不影响它们。
+    let removed = crate::auth::clear_douyin_cookies(&app).await.unwrap_or(0);
+    if removed > 0 {
+        log(&app, "info", format!("登录前清除 {removed} 条残留抖音 Cookie"));
+    }
     crate::auth::open_login_window(&app)?;
     state.login_stop.store(false, Ordering::Relaxed);
+    state.account_login_busy.store(true, Ordering::Relaxed);
     Ok(())
 }
 
@@ -175,25 +262,31 @@ pub async fn wait_login(
         std::time::Duration::from_secs(300),
         move || stop.load(Ordering::Relaxed),
     )
-    .await?;
-
+    .await;
+    state.account_login_busy.store(false, Ordering::Relaxed);
+    let cookie = cookie?;
     let Some(c) = cookie else { return Ok(None) };
-
-    let mut s = state.settings_snapshot();
-    s.cookie = c.clone();
-    state.save_settings(s)?;
 
     let status = state.douyin.check_cookie(&c).await;
     let profile = if status == CookieStatus::Ok {
-        let p = state.douyin.self_profile(&c).await.unwrap_or_default();
-        state.set_profile(p.clone());
-        p
+        state.douyin.self_profile(&c).await.unwrap_or_default()
     } else {
         ProfileInfo::default()
     };
 
+    if status == CookieStatus::Ok {
+        // 同一个账号重复登录时按 id 覆盖旧条目，不会堆出一串同名账号
+        let account = Account::from_profile(&profile, c.clone(), status);
+        let who = account.display();
+        state.upsert_account(account)?;
+        log(&app, "info", format!("已登录账号：{who}"));
+    } else {
+        log(&app, "warn", "登录未完成：Cookie 里没有有效的 sessionid");
+    }
+
     let _ = app.emit(EV_COOKIE, status);
     let _ = app.emit(EV_PROFILE, profile.clone());
+    let _ = app.emit(EV_ACCOUNTS, account_views(&state));
     crate::auth::focus_main(&app);
     Ok(Some(LoginResult {
         cookie: c,
@@ -205,6 +298,7 @@ pub async fn wait_login(
 #[tauri::command]
 pub fn cancel_login(app: AppHandle, state: State<'_, AppState>) {
     state.login_stop.store(true, Ordering::Relaxed);
+    state.account_login_busy.store(false, Ordering::Relaxed);
     crate::auth::close_login_window(&app);
 }
 
@@ -213,34 +307,97 @@ pub fn cancel_login(app: AppHandle, state: State<'_, AppState>) {
 pub struct CookieState {
     pub status: CookieStatus,
     pub profile: ProfileInfo,
+    pub accounts: Vec<AccountView>,
 }
 
+/// 逐个账号复查 cookie 是否还有效，返回全部账号的最新状态。
 #[tauri::command]
 pub async fn check_cookie(app: AppHandle, state: State<'_, AppState>) -> AppResult<CookieState> {
-    let s = state.settings_snapshot();
-    if s.cookie.is_empty() {
+    let all = state.accounts();
+    if all.is_empty() {
+        let _ = app.emit(EV_COOKIE, CookieStatus::Empty);
         return Ok(CookieState {
             status: CookieStatus::Empty,
             profile: state.profile_snapshot(),
+            accounts: Vec::new(),
         });
     }
-    let status = state.douyin.check_cookie(&s.cookie).await;
 
-    let mut profile = state.profile_snapshot();
-    if status == CookieStatus::Expired {
-        if !profile.avatar_url.is_empty() {
-            state.clear_profile();
-            profile = ProfileInfo::default();
-        }
-    } else if status == CookieStatus::Ok && profile.avatar_url.is_empty() {
-        if let Ok(p) = state.douyin.self_profile(&s.cookie).await {
-            state.set_profile(p.clone());
-            profile = p;
+    for a in &all {
+        let status = if a.cookie.is_empty() {
+            CookieStatus::Empty
+        } else {
+            state.douyin.check_cookie(&a.cookie).await
+        };
+        state.set_account_status(&a.id, status);
+        // 有效但本地没头像 → 顺手补一次，手动贴 cookie 的用户也能看到头像
+        if status == CookieStatus::Ok && a.avatar_url.is_empty() {
+            if let Ok(p) = state.douyin.self_profile(&a.cookie).await {
+                let updated = Account::from_profile(&p, a.cookie.clone(), status);
+                let _ = state.upsert_existing_account(updated);
+            }
         }
     }
+
+    let active = state.active_account();
+    let status = active.as_ref().map(|a| a.status).unwrap_or(CookieStatus::Empty);
+    // 当前账号失效时不清列表，只把侧栏头像退回登录按钮；账号条目仍在，
+    // 用户可以点开换成别的账号，或重新登录同一个账号。
+    let profile = state.profile_snapshot();
+
     let _ = app.emit(EV_COOKIE, status);
     let _ = app.emit(EV_PROFILE, profile.clone());
-    Ok(CookieState { status, profile })
+    let views = account_views(&state);
+    let _ = app.emit(EV_ACCOUNTS, views.clone());
+    Ok(CookieState {
+        status,
+        profile,
+        accounts: views,
+    })
+}
+
+/// 切换当前账号。
+#[tauri::command]
+pub fn switch_account(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> AppResult<Vec<AccountView>> {
+    if state.any_fetching() || state.downloading_count() > 0 {
+        return Err(AppError::msg("任务进行中，请先停止后再切换账号"));
+    }
+    state.set_active_account(&id)?;
+    let active = state.active_account();
+    let status = active.as_ref().map(|a| a.status).unwrap_or(CookieStatus::Empty);
+    let profile = state.profile_snapshot();
+    let _ = app.emit(EV_COOKIE, status);
+    let _ = app.emit(EV_PROFILE, profile);
+    let views = account_views(&state);
+    let _ = app.emit(EV_ACCOUNTS, views.clone());
+    Ok(views)
+}
+
+/// 删除一个账号。删的是当前账号时自动切到剩下的第一个。
+#[tauri::command]
+pub fn remove_account(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> AppResult<Vec<AccountView>> {
+    if state.any_fetching() || state.downloading_count() > 0 {
+        return Err(AppError::msg("任务进行中，请先停止后再删除账号"));
+    }
+    state.remove_account(&id)?;
+    let status = state
+        .active_account()
+        .map(|a| a.status)
+        .unwrap_or(CookieStatus::Empty);
+    let profile = state.profile_snapshot();
+    let _ = app.emit(EV_COOKIE, status);
+    let _ = app.emit(EV_PROFILE, profile);
+    let views = account_views(&state);
+    let _ = app.emit(EV_ACCOUNTS, views.clone());
+    Ok(views)
 }
 
 #[tauri::command]
@@ -249,22 +406,31 @@ pub async fn set_cookie(
     state: State<'_, AppState>,
     cookie: String,
 ) -> AppResult<CookieState> {
-    let mut s = state.settings_snapshot();
-    s.cookie = cookie.trim().to_string();
-    state.save_settings(s.clone())?;
-
-    let status = state.douyin.check_cookie(&s.cookie).await;
-    let profile = if status == CookieStatus::Ok {
-        let p = state.douyin.self_profile(&s.cookie).await.unwrap_or_default();
-        state.set_profile(p.clone());
-        p
+    let c = cookie.trim().to_string();
+    if c.is_empty() {
+        return Err(AppError::msg("Cookie 为空"));
+    }
+    let status = state.douyin.check_cookie(&c).await;
+    if status == CookieStatus::Ok {
+        let p = state.douyin.self_profile(&c).await.unwrap_or_default();
+        let account = Account::from_profile(&p, c, status);
+        let who = account.display();
+        state.upsert_account(account)?;
+        log(&app, "info", format!("已添加账号：{who}"));
     } else {
-        state.clear_profile();
-        ProfileInfo::default()
-    };
+        // 无效 cookie 不建账号，避免列表里堆一堆不能用的条目
+        log(&app, "warn", "Cookie 无效，未添加账号");
+    }
+    let profile = state.profile_snapshot();
     let _ = app.emit(EV_COOKIE, status);
     let _ = app.emit(EV_PROFILE, profile.clone());
-    Ok(CookieState { status, profile })
+    let views = account_views(&state);
+    let _ = app.emit(EV_ACCOUNTS, views.clone());
+    Ok(CookieState {
+        status,
+        profile,
+        accounts: views,
+    })
 }
 
 /// 按 sec_uid 查账号资料（用户列表添加链接时自动填最新用户名）。
@@ -273,25 +439,124 @@ pub async fn lookup_profile(
     state: State<'_, AppState>,
     sec_uid: String,
 ) -> AppResult<ProfileInfo> {
-    let s = state.settings_snapshot();
-    if s.cookie.is_empty() {
+    let Some(cookie) = state.active_cookie() else {
         return Err(AppError::msg("请先登录，查询用户信息需要 Cookie"));
-    }
+    };
     let id = sec_uid.trim();
     if id.is_empty() {
         return Err(AppError::msg("sec_user_id 为空"));
     }
-    state.douyin.profile_by_sec_uid(id, &s.cookie).await
+    state.douyin.profile_by_sec_uid(id, &cookie).await
 }
 
+// ---------------- 关注列表 ----------------
+
+/// 读当前账号缓存的关注列表。
 #[tauri::command]
-pub fn logout(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
-    let mut s = state.settings_snapshot();
-    s.cookie.clear();
-    state.save_settings(s)?;
-    state.clear_profile();
-    let _ = app.emit(EV_COOKIE, CookieStatus::Empty);
-    let _ = app.emit(EV_PROFILE, ProfileInfo::default());
+pub fn get_following(state: State<'_, AppState>) -> crate::models::FollowingGroup {
+    let account_id = state.active_account_id();
+    state.following_of(&account_id)
+}
+
+/// 抓取当前账号的关注列表并覆盖本地缓存。
+///
+/// 只能取当前登录账号自己的：别人的关注列表接口恒返回隐私错误码 2096。
+/// 覆盖而不是合并——用户取消关注的人必须从列表里消失。
+#[tauri::command]
+pub async fn refresh_following(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<crate::models::FollowingGroup> {
+    let Some(account) = state.active_account() else {
+        return Err(AppError::msg("请先登录获取 Cookie"));
+    };
+    if !account.usable() {
+        return Err(AppError::msg("当前账号的 Cookie 已失效，请重新登录"));
+    }
+
+    let douyin = state.douyin.clone();
+    let sec = account.sec_uid.clone();
+    let cookie = account.cookie.clone();
+    let stop = state.fetch_flag(FetchMode::Post);
+    stop.store(false, Ordering::Relaxed);
+    let stop_cb = stop.clone();
+
+    log(&app, "info", format!("开始更新关注列表：{}", account.display()));
+    let outcome = douyin
+        .fetch_following(&sec, &cookie, move || stop_cb.load(Ordering::Relaxed))
+        .await?;
+
+    if let Some(w) = &outcome.warning {
+        log(&app, "warn", format!("关注列表未抓全：{w}"));
+    }
+    let users: Vec<UserEntry> = outcome
+        .users
+        .into_iter()
+        .map(|u| UserEntry {
+            username: u.nickname,
+            sec_uid: u.sec_uid,
+        })
+        .collect();
+
+    let group = crate::models::FollowingGroup {
+        account_id: account.id.clone(),
+        account_nickname: account.display(),
+        updated_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        total: outcome.total,
+        users,
+    };
+    state.set_following(group.clone())?;
+
+    // 服务端报的总数可能包含隐私账号，实际取到的通常更少，这里把差异说清楚
+    let shown = group.users.len();
+    let msg = if outcome.total > 0 && (outcome.total as usize) > shown {
+        format!(
+            "关注列表已更新：{shown} 个（服务端报 {total} 个，差额多为不可见账号）",
+            total = outcome.total
+        )
+    } else {
+        format!("关注列表已更新：{shown} 个")
+    };
+    log(&app, "info", msg);
+    let _ = app.emit(EV_FOLLOWING, group.clone());
+    Ok(group)
+}
+
+/// 退出当前账号（从账号列表里删掉它）。
+#[tauri::command]
+pub async fn logout(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
+    if state.any_fetching() || state.downloading_count() > 0 {
+        return Err(AppError::msg("任务进行中，请先停止后再退出登录"));
+    }
+    let active = state.active_account_id();
+    if !active.is_empty() {
+        state.remove_account(&active)?;
+    } else {
+        let mut s = state.settings_snapshot();
+        s.cookie.clear();
+        state.save_settings(s)?;
+        state.clear_profile();
+    }
+
+    // 先掐掉可能还在跑的登录轮询，再关掉登录窗：否则那个窗口里的页面
+    // 会在下一次轮询时把旧 sessionid 又读回来，覆盖掉刚清空的设置。
+    state.login_stop.store(true, Ordering::Relaxed);
+    state.account_login_busy.store(false, Ordering::Relaxed);
+    crate::auth::close_login_window(&app);
+
+    // 只清 settings.json 不够：登录窗口和主窗口共用同一份 WebView2 user data，
+    // sessionid 落在磁盘 cookie 库里，下次打开登录窗一加载 douyin.com 就被读出来，
+    // 表现为「刚退出登录、再点登录又直接进回原账号」。这里把抖音域下的 cookie 一并删掉。
+    let removed = crate::auth::clear_douyin_cookies(&app).await.unwrap_or(0);
+    log(&app, "info", format!("已退出登录，清除 {removed} 条抖音 Cookie"));
+
+    let status = state
+        .active_account()
+        .map(|a| a.status)
+        .unwrap_or(CookieStatus::Empty);
+    let _ = app.emit(EV_COOKIE, status);
+    let _ = app.emit(EV_PROFILE, state.profile_snapshot());
+    let _ = app.emit(EV_ACCOUNTS, account_views(&state));
     Ok(())
 }
 
@@ -311,18 +576,42 @@ pub struct StartAck {
 }
 
 /// 启动抓取后立即返回，进度通过事件推送。`mode` 决定写到哪一页。
+///
+/// 抓取范围始终由「链接 + 当前账号」决定，不受登录了几个账号影响：
+/// 留空抓的是当前账号的「我的」数据，填了链接就抓链接指向的那个人。
+/// 但**翻页**可以借用其它账号：主页作品与点赞作品的 `max_cursor` 是毫秒
+/// 时间戳，实测与账号无关、可任意跳跃，多个账号各领一段互不重叠的区间
+/// 并行翻，再按 aweme_id 去重合并，结果与单账号串行完全一致。
 #[tauri::command]
 pub async fn start_fetch(
     app: AppHandle,
     state: State<'_, AppState>,
     req: FetchReq,
 ) -> AppResult<StartAck> {
-    let settings = state.settings_snapshot();
-    if settings.cookie.is_empty() {
-        return Err(AppError::msg("请先登录获取 Cookie"));
+    let usable = state.usable_accounts();
+    if usable.is_empty() {
+        if state.accounts().is_empty() {
+            return Err(AppError::msg("请先登录获取 Cookie"));
+        }
+        return Err(AppError::msg("所有账号 Cookie 都已失效，请重新登录"));
     }
+    // 当前账号排在最前：解析链接、查作者资料都用它，行为才可预期。
+    let active_id = state.active_account_id();
+    let mut cookies: Vec<String> = Vec::with_capacity(usable.len());
+    if let Some(a) = usable.iter().find(|a| a.id == active_id) {
+        cookies.push(a.cookie.clone());
+    }
+    for a in &usable {
+        if a.id != active_id {
+            cookies.push(a.cookie.clone());
+        }
+    }
+    let parallel = cookies.len();
     if req.url.trim().is_empty() && req.mode == FetchMode::Single {
         return Err(AppError::msg("请粘贴作品链接"));
+    }
+    if state.downloading_count() > 0 {
+        return Err(AppError::msg("正在下载作品，请等待完成或先停止下载"));
     }
     if state.read_mode(req.mode, |st| st.fetching).unwrap_or(false) {
         return Err(AppError::msg("该页面已在获取中，请先停止"));
@@ -332,33 +621,44 @@ pub async fn start_fetch(
         return Err(AppError::msg("已有一个页面正在获取，请等待完成或先停止"));
     }
 
+    let url = req.url.trim().to_string();
     state.reset_mode(req.mode);
     let mode = req.mode;
     let slug = mode.slug().to_string();
     state.with_mode(mode, |st| {
         st.fetching = true;
-        st.url = req.url.clone();
+        st.url = url.clone();
     });
     state.fetch_flag(mode).store(false, Ordering::Relaxed);
 
     let douyin = state.douyin.clone();
     let stop = state.fetch_flag(mode);
     let app2 = app.clone();
-    let url = req.url.clone();
-    let cookie = settings.cookie.clone();
+    let slug_job = slug.clone();
+
+    // 主页的游标是毫秒时间戳、与账号无关，多账号可以各领一段并行翻页。
+    // 点赞虽然游标同样可跳跃，但接口只对「本人 cookie + 本人 sec_user_id」返回数据，
+    // 多账号混着翻只会让非本人账号领到游标、拿到空页把游标链截断，所以内部会先收敛
+    // 到目标账号本人那一份再串行（见 fetch_all_multi），这里不宣称并行。
+    // 收藏接口的游标在 body 里、步进语义未验证，也走单账号串行。
+    if parallel > 1 && mode == FetchMode::Post {
+        log(
+            &app2,
+            "info",
+            format!("{}：{} 个账号并行翻页", mode.label(), parallel),
+        );
+    }
 
     tauri::async_runtime::spawn(async move {
-        let stop_cb = stop.clone();
-        let app_cb = app2.clone();
-        let slug_cb = slug.clone();
-        let app_prof = app2.clone();
-        let mode_prof = mode;
-        // 分页回调发生在 profile 之后，用一个共享槽把 owner 传进去
         let owner_slot: Arc<std::sync::Mutex<crate::douyin::parser::Owner>> =
             Arc::new(std::sync::Mutex::new(crate::douyin::parser::Owner::default()));
-        let owner_for_page = owner_slot.clone();
+
+        let stop_cb = stop.clone();
+        let app_cb = app2.clone();
+        let app_prof = app2.clone();
+        let mode_prof = mode;
+        let prof_slot = owner_slot.clone();
         let prof_cb = move |p: &ProfileInfo| {
-            // 先把昵称写进该页面的 summary，前端立刻能显示
             if let Some(st) = app_prof.try_state::<AppState>() {
                 st.with_mode(mode_prof, |s| {
                     s.summary.nickname = p.nickname.clone();
@@ -366,66 +666,66 @@ pub async fn start_fetch(
                     s.summary.mode = mode_prof.slug().to_string();
                 });
             }
-            if let Ok(mut o) = owner_slot.lock() {
-                *o = crate::douyin::parser::Owner::from_profile(p);
-            }
             let _ = app_prof.emit(EV_PROFILE_FETCHING, serde_json::json!({
                 "mode": mode_prof.slug(),
                 "nickname": p.nickname,
                 "uniqueId": p.unique_id,
             }));
+            if let Ok(mut o) = prof_slot.lock() {
+                *o = crate::douyin::parser::Owner::from_profile(p);
+            }
+        };
+
+        let owner_for_page = owner_slot.clone();
+        // 闭包会拿走一份 slug，收尾时还要再用一次
+        let slug_page = slug_job.clone();
+        let page_cb = move |page: u32, list: &[serde_json::Value]| {
+            let owner = owner_for_page
+                .lock()
+                .map(|o| o.clone())
+                .unwrap_or_default();
+            // 就地解析：回调返回后原始 JSON 就被释放，
+            // 抓几千条作品时内存不再随页数线性增长。
+            let rows = crate::douyin::parser::parse_all(list, &owner);
+            let stats = crate::douyin::parser::stats_all(list);
+            let added = rows.len() as u32;
+            let total = if let Some(st) = app_cb.try_state::<AppState>() {
+                st.with_mode(mode, |s| {
+                    s.tasks.extend(rows.iter().cloned());
+                    s.stats.extend(stats);
+                    s.tasks.len() as u32
+                })
+            } else {
+                added
+            };
+            let _ = app_cb.emit(
+                EV_FETCH_PAGE,
+                FetchPageEvent {
+                    mode: slug_page.clone(),
+                    page,
+                    added,
+                    total,
+                    tasks: rows,
+                },
+            );
         };
 
         let result = douyin
-            .fetch_all(&url, &cookie, mode, move || stop_cb.load(Ordering::Relaxed), prof_cb, {
-                // 既然不再用 has_more 终止翻页，就必须自己防重复：
-                // 服务端在尾页反复返回同一批数据时，游标一直变而内容不变。
-                // 前端按 id 去重，后端也必须去重，否则两边条数对不上。
-                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                move |page, list| {
-                    let owner = owner_for_page
-                        .lock()
-                        .map(|o| o.clone())
-                        .unwrap_or_default();
-                    // 就地解析：回调返回后原始 JSON 就被释放，
-                    // 抓几千条作品时内存不再随页数线性增长。
-                    let rows = crate::douyin::parser::parse_all(list, &owner);
-                    let stats = crate::douyin::parser::stats_all(list);
-                    let mut fresh = Vec::with_capacity(rows.len());
-                    for r in rows {
-                        if seen.insert(r.id.clone()) {
-                            fresh.push(r);
-                        }
-                    }
-                    let added = fresh.len() as u32;
-                    // 后端是权威列表，前端只是投影：每页把扁平行推过去即可
-                    let total = if let Some(st) = app_cb.try_state::<AppState>() {
-                        st.with_mode(mode, |s| {
-                            s.tasks.extend(fresh.iter().cloned());
-                            s.stats.extend(stats);
-                            s.tasks.len() as u32
-                        })
-                    } else {
-                        added
-                    };
-                    let _ = app_cb.emit(
-                        EV_FETCH_PAGE,
-                        FetchPageEvent {
-                            mode: slug_cb.clone(),
-                            page,
-                            added,
-                            total,
-                            tasks: fresh,
-                        },
-                    );
-                }
-            })
+            .fetch_all_multi(
+                &url,
+                &cookies,
+                mode,
+                move || stop_cb.load(Ordering::Relaxed),
+                prof_cb,
+                page_cb,
+            )
             .await;
 
         let st = app2.state::<AppState>();
+        let stopped = stop.load(Ordering::Relaxed);
+
         match result {
             Ok((profile, outcome)) => {
-                // 任务与统计已在回调里逐页写入，这里只收尾
                 if let Some(w) = &outcome.warning {
                     log(&app2, "error", format!("{}未抓全：{w}", mode.label()));
                 }
@@ -435,35 +735,34 @@ pub async fn start_fetch(
                         unique_id: profile.unique_id.clone(),
                         sec_uid: profile.sec_uid.clone(),
                         count: s.tasks.len(),
-                        mode: slug.clone(),
+                        mode: slug_job.clone(),
                     };
                     s.fetching = false;
                     s.summary.count
                 });
-
-                // 把刚抓到的用户记进用户列表，下次可直接点开
                 remember_user(&app2, &st, &profile, &url, mode);
-                log(
-                    &app2,
-                    "info",
-                    format!("{}完成：{} 个文件", mode.label(), count),
-                );
+                if stopped {
+                    log(&app2, "info", "抓取已停止");
+                } else {
+                    log(
+                        &app2,
+                        "info",
+                        format!("{}完成：{} 个文件", mode.label(), count),
+                    );
+                }
                 let summary = st.summary_of(mode);
                 let _ = app2.emit(EV_FETCH_DONE, summary);
             }
             Err(e) => {
                 st.with_mode(mode, |s| s.fetching = false);
-                let stopped = stop.load(Ordering::Relaxed);
-                if stopped {
-                    log(&app2, "info", "抓取已停止");
-                } else {
+                if !stopped {
                     log(&app2, "error", format!("抓取失败: {e}"));
                 }
                 let _ = app2.emit(
                     EV_FETCH_DONE,
                     serde_json::json!({
-                        "mode": slug,
-                        "error": e.to_string(),
+                        "mode": slug_job,
+                        "error": if stopped { String::new() } else { e.to_string() },
                         "stopped": stopped
                     }),
                 );
@@ -479,6 +778,12 @@ pub async fn start_fetch(
 pub struct BatchFetchReq {
     pub urls: Vec<String>,
     pub mode: FetchMode,
+    /// 是否把抓到的作者写进「历史记录」。
+    ///
+    /// 从关注列表发起的批量获取传 false：那些人本来就在关注列表里，
+    /// 再往历史记录里塞一份只会让两个列表重复。
+    #[serde(default)]
+    pub remember: Option<bool>,
 }
 
 /// 批量抓取多个主页：串行执行，结果合并到同一页面。
@@ -488,15 +793,17 @@ pub async fn batch_fetch(
     state: State<'_, AppState>,
     req: BatchFetchReq,
 ) -> AppResult<StartAck> {
-    let settings = state.settings_snapshot();
-    if settings.cookie.is_empty() {
+    let Some(cookie) = state.active_cookie() else {
         return Err(AppError::msg("请先登录获取 Cookie"));
-    }
+    };
     if req.urls.is_empty() {
         return Err(AppError::msg("请先勾选要批量获取的用户"));
     }
     if req.mode == FetchMode::Single {
         return Err(AppError::msg("批量获取不支持单作品模式"));
+    }
+    if state.downloading_count() > 0 {
+        return Err(AppError::msg("正在下载作品，请等待完成或先停止下载"));
     }
     if state.any_fetching() {
         return Err(AppError::msg("已有抓取任务在进行中"));
@@ -504,6 +811,7 @@ pub async fn batch_fetch(
 
     let mode = req.mode;
     let slug = mode.slug().to_string();
+    let remember = req.remember.unwrap_or(true);
     state.reset_mode(mode);
     state.with_mode(mode, |st| st.fetching = true);
     state.fetch_flag(mode).store(false, Ordering::Relaxed);
@@ -511,7 +819,6 @@ pub async fn batch_fetch(
     let douyin = state.douyin.clone();
     let stop = state.fetch_flag(mode);
     let app2 = app.clone();
-    let cookie = settings.cookie.clone();
     let urls = req.urls.clone();
 
     tauri::async_runtime::spawn(async move {
@@ -604,7 +911,9 @@ pub async fn batch_fetch(
                         }
                     });
                     let app_ref = app2.clone();
-                    remember_user(&app_ref, &app2.state::<AppState>(), &profile, u, mode);
+                    if remember {
+                        remember_user(&app_ref, &app2.state::<AppState>(), &profile, u, mode);
+                    }
                 }
                 Err(e) => {
                     log(&app2, "error", format!("{u} 获取失败: {e}"));
@@ -731,8 +1040,8 @@ pub async fn start_download(
         .collect();
 
     let ctx = Arc::new(DownloadCtx {
-        client: state.douyin.client.clone(),
-        cookie: settings.cookie.clone(),
+        client: state.download_client.clone(),
+        cookie: state.active_cookie().unwrap_or_default(),
         referer: "https://www.douyin.com/".into(),
         concurrency: settings.threads as usize,
         include_date: settings.include_date_in_filename,
@@ -741,7 +1050,9 @@ pub async fn start_download(
         folder_suffix: mode.folder_suffix().to_string(),
     });
 
-    let (todo, already) = crate::download::plan_targets(&selected, &ctx);
+    let (todo, already) = crate::download::plan_downloads(&selected, &ctx);
+    let protected: std::collections::HashSet<std::path::PathBuf> =
+        already.iter().map(|p| p.target.clone()).collect();
     let skipped = already.len() as u32;
     // 跳过只报总数：一次几百个作品的批次里逐条打印会把真正的失败信息埋掉
     if skipped > 0 {
@@ -750,16 +1061,61 @@ pub async fn start_download(
 
     let slug = mode.slug().to_string();
 
+    // 初始化单作品下载明细列表（供底部抽屉展示，含待下载项与已跳过项）
+    let mut initial_items: Vec<DownloadItemProgress> = Vec::with_capacity(todo.len() + already.len());
+    for p in &todo {
+        initial_items.push(DownloadItemProgress {
+            id: p.row.id.clone(),
+            desc: p.row.desc.clone(),
+            kind: p.row.kind.clone(),
+            status: "pending".to_string(),
+            downloaded: 0,
+            total: p.row.data_size,
+            error: String::new(),
+        });
+    }
+    for p in &already {
+        let sz = std::fs::metadata(&p.target)
+            .map(|m| m.len())
+            .unwrap_or(p.row.data_size);
+        initial_items.push(DownloadItemProgress {
+            id: p.row.id.clone(),
+            desc: p.row.desc.clone(),
+            kind: p.row.kind.clone(),
+            status: "skipped".to_string(),
+            downloaded: sz,
+            total: sz,
+            error: String::new(),
+        });
+    }
+    state.with_mode(mode, |s| s.download_items = initial_items.clone());
+    let _ = app.emit(
+        EV_DOWNLOAD_ITEMS,
+        DownloadItemsEvent {
+            mode: slug.clone(),
+            reset: true,
+            items: initial_items,
+        },
+    );
+
     if todo.is_empty() {
         let done = DownloadSummary {
             mode: slug.clone(),
             ok: 0,
             skipped,
+            reused: 0,
             failed: 0,
             stopped: false,
             failures: Vec::new(),
         };
-        state.with_mode(mode, |s| s.last_download = Some(done.clone()));
+        state.with_mode(mode, |s| {
+            s.progress = ProgressEvent {
+                mode: slug.clone(),
+                completed: skipped,
+                total: skipped,
+            };
+            s.last_download = Some(done.clone());
+        });
         log(&app, "info", format!("全部已存在，跳过 {skipped} 个"));
         let _ = app.emit(EV_DOWNLOAD_DONE, done);
         return Ok(BusyState {
@@ -787,10 +1143,13 @@ pub async fn start_download(
     tauri::async_runtime::spawn(async move {
         let app_ev = app2.clone();
         let slug_ev = slug2.clone();
+        let app_items = app2.clone();
+        let slug_items = slug2.clone();
         let stop_q = stop.clone();
 
-        let result = crate::download::run_queue(
+        let result = crate::download::run_planned_queue_with_items(
             todo,
+            protected,
             ctx,
             move || stop_q.load(Ordering::Relaxed),
             move |p| {
@@ -809,6 +1168,33 @@ pub async fn start_download(
                     },
                 );
             },
+            move |batch| {
+                if let Some(st) = app_items.try_state::<AppState>() {
+                    st.with_mode(mode, |s| {
+                        let idx: std::collections::HashMap<String, usize> = s
+                            .download_items
+                            .iter()
+                            .enumerate()
+                            .map(|(i, it)| (it.id.clone(), i))
+                            .collect();
+                        for it in &batch {
+                            if let Some(&pos) = idx.get(&it.id) {
+                                s.download_items[pos] = it.clone();
+                            } else {
+                                s.download_items.push(it.clone());
+                            }
+                        }
+                    });
+                }
+                let _ = app_items.emit(
+                    EV_DOWNLOAD_ITEMS,
+                    DownloadItemsEvent {
+                        mode: slug_items.clone(),
+                        reset: false,
+                        items: batch,
+                    },
+                );
+            },
         )
         .await;
 
@@ -817,19 +1203,30 @@ pub async fn start_download(
 
         match result {
             Ok(mut s) => {
-                s.skipped = skipped;
+                s.skipped += skipped;
                 s.mode = slug2.clone();
                 st.with_mode(mode, |st2| st2.last_download = Some(s.clone()));
-                let msg = if s.stopped {
-                    format!("下载已停止：成功 {}，失败 {}，跳过 {}", s.ok, s.failed, skipped)
+                let reuse_part = if s.reused > 0 {
+                    format!("（复用 {}）", s.reused)
                 } else {
-                    format!("下载完成：成功 {}，失败 {}，跳过 {}", s.ok, s.failed, skipped)
+                    String::new()
+                };
+                let msg = if s.stopped {
+                    format!(
+                        "下载已停止：成功 {}{}，失败 {}，跳过 {}",
+                        s.ok, reuse_part, s.failed, s.skipped
+                    )
+                } else {
+                    format!(
+                        "下载完成：成功 {}{}，失败 {}，跳过 {}",
+                        s.ok, reuse_part, s.failed, s.skipped
+                    )
                 };
                 log(&app2, if s.failed > 0 { "warn" } else { "info" }, msg);
 
-                // 失败逐个列出：这里的信息才有排查价值，必须完整
+                // 失败逐个列出：统一由后端发 EV_LOG，前端不再重复 pushLog
                 for (desc, reason) in &s.failures {
-                    let short: String = desc.chars().take(40).collect();
+                    let short: String = desc.chars().take(60).collect();
                     log(&app2, "error", format!("失败：{short} —— {reason}"));
                 }
                 let _ = app2.emit(EV_DOWNLOAD_DONE, s);
@@ -842,6 +1239,7 @@ pub async fn start_download(
                         mode: slug2,
                         ok: 0,
                         skipped,
+                        reused: 0,
                         failed: total,
                         stopped: true,
                         failures: Vec::new(),
@@ -953,7 +1351,7 @@ pub struct ExportResult {
 }
 
 #[tauri::command]
-pub fn export_urls(state: State<'_, AppState>, mode: String) -> AppResult<ExportResult> {
+pub fn export_urls(app: AppHandle, state: State<'_, AppState>, mode: String) -> AppResult<ExportResult> {
     let m = parse_mode(&mode)?;
     let settings = state.settings_snapshot();
     // 只取导出需要的两样东西：任务与摘要。整份 ModeState 克隆会连
@@ -965,26 +1363,25 @@ pub fn export_urls(state: State<'_, AppState>, mode: String) -> AppResult<Export
         return Err(AppError::msg("没有作品数据可以导出"));
     }
     let folder = crate::config::urls_root(&settings);
-    let base = crate::config::user_folder_name(
-        if summary.nickname.is_empty() {
-            "抖音用户"
-        } else {
-            &summary.nickname
-        },
-        &summary.unique_id,
-        m.slug(),
-    );
-    let path = crate::export::write_urls(
+    let groups = group_by_owner(&tasks);
+    if groups.len() > 1 {
+        log(
+            &app,
+            "info",
+            format!("按 {} 个作者分别导出直链", groups.len()),
+        );
+    }
+    let path = crate::export::write_urls_grouped(
         &folder,
-        &base,
-        &tasks,
+        &fallback_base(&summary, m.slug()),
+        &groups,
         settings.add_title_when_export_urls,
     )?;
     Ok(ExportResult { path })
 }
 
 #[tauri::command]
-pub fn export_excel(state: State<'_, AppState>, mode: String) -> AppResult<ExportResult> {
+pub fn export_excel(app: AppHandle, state: State<'_, AppState>, mode: String) -> AppResult<ExportResult> {
     let m = parse_mode(&mode)?;
     let settings = state.settings_snapshot();
     let (summary, tasks, stats) = state
@@ -993,24 +1390,106 @@ pub fn export_excel(state: State<'_, AppState>, mode: String) -> AppResult<Expor
     if tasks.is_empty() {
         return Err(AppError::msg("没有作品数据可以导出"));
     }
-    // 有统计就用真实互动数据；老版本残留的空 stats 则退回只导出可下载字段
-    let rows = if stats.is_empty() {
-        build_excel_rows(&tasks)
-    } else {
-        stats.iter().map(stat_to_row).collect()
-    };
     let folder = crate::config::excel_root(&settings);
-    let base = crate::config::user_folder_name(
+    // 有统计就用真实互动数据，缺哪条用作品自身信息补齐（互动字段为 0）
+    let groups = group_rows_by_owner(&tasks, &stats);
+    if groups.len() > 1 {
+        log(
+            &app,
+            "info",
+            format!("按 {} 个作者分别导出 Excel", groups.len()),
+        );
+    }
+    let path = crate::export::write_xlsx_grouped(
+        &folder,
+        &fallback_base(&summary, m.slug()),
+        &groups,
+    )?;
+    Ok(ExportResult { path })
+}
+
+/// 兜底文件名：一批数据里只有一个作者时用它，规则与旧版一致。
+fn fallback_base(summary: &FetchSummary, mode: &str) -> String {
+    crate::config::user_folder_name(
         if summary.nickname.is_empty() {
             "抖音用户"
         } else {
             &summary.nickname
         },
         &summary.unique_id,
-        m.slug(),
-    );
-    let path = crate::export::write_xlsx(&folder, &base, &rows)?;
-    Ok(ExportResult { path })
+        mode,
+    )
+}
+
+/// 按作品归属的作者分组。
+///
+/// 批量获取把多个人的作品合并进了同一页，导出时若只按页面 summary（第一个人的
+/// 昵称）生成一个文件，其余人的作品会被写进这个人的文件里。这里以作品自带的
+/// `owner_*` 分组，每人一份；`owner` 全空的旧数据退回 `fallback_base`。
+fn group_by_owner(tasks: &[TaskRow]) -> Vec<crate::export::OwnerGroup<'_>> {
+    use std::collections::BTreeMap;
+    let mut map: BTreeMap<String, Vec<&TaskRow>> = BTreeMap::new();
+    for t in tasks {
+        map.entry(owner_key(t)).or_default().push(t);
+    }
+    map.into_iter()
+        .map(|(name, rows)| crate::export::OwnerGroup { name, rows })
+        .collect()
+}
+
+/// Excel 版本：按 `aweme_id` 把作品与统计行配对，再按作者分组。
+///
+/// 不能用下标配对：一条图集作品在 `tasks` 里会展开成多条（每张图一条），
+/// 而 `stats` 里只有一条，两者长度必然不等。按下标配对会一条都匹配不上，
+/// 最终 `groups` 为空、导出报「没有可导出的作品」。
+///
+/// 同一条作品在 `tasks` 里出现多次时只占一行，避免 Excel 里出现重复条目。
+/// 统计行缺失时用作品自身信息补齐（互动字段为 0），不做下标回退——那样
+/// 会把别的作品的互动数据套到这条上。
+fn group_rows_by_owner(
+    tasks: &[TaskRow],
+    stats: &[AwemeStat],
+) -> Vec<crate::export::ExcelGroup> {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    let stat_map: HashMap<&str, &AwemeStat> = stats
+        .iter()
+        .filter(|s| !s.aweme_id.is_empty())
+        .map(|s| (s.aweme_id.as_str(), s))
+        .collect();
+    let mut emitted: HashSet<&str> = HashSet::new();
+    let mut map: BTreeMap<String, Vec<crate::export::ExcelRow>> = BTreeMap::new();
+    for t in tasks {
+        if !t.aweme_id.is_empty() && !emitted.insert(t.aweme_id.as_str()) {
+            continue;
+        }
+        let row = stat_map
+            .get(t.aweme_id.as_str())
+            .copied()
+            .map(stat_to_row)
+            .or_else(|| build_excel_rows(std::slice::from_ref(t)).pop());
+        if let Some(r) = row {
+            map.entry(owner_key(t)).or_default().push(r);
+        }
+    }
+    map.into_iter()
+        .map(|(name, rows)| crate::export::ExcelGroup { name, rows })
+        .collect()
+}
+
+/// 作者目录名：昵称-unique_id，与下载目录、旧导出一致。缺失时用 sec_uid 兜底。
+fn owner_key(t: &TaskRow) -> String {
+    if t.owner_nickname.is_empty() && t.owner_unique_id.is_empty() && t.owner_sec_uid.is_empty() {
+        return String::new();
+    }
+    crate::config::user_folder_name(
+        if t.owner_nickname.is_empty() {
+            "抖音用户"
+        } else {
+            &t.owner_nickname
+        },
+        &t.owner_unique_id,
+        "",
+    )
 }
 
 /// 把精简统计转成 Excel 行。
@@ -1088,15 +1567,34 @@ pub fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
+/// 打开 path 所在的位置。
+///
+/// - 传目录：直接打开这个目录
+/// - 传文件：打开父目录并**选中该文件**（Windows 上是资源管理器的定位行为）
+///
+/// 用 `reveal_item_in_dir` 而不是 `open_path(parent)`：后者只会停在目录里，
+/// 用户还得自己找刚导出的那个文件。
 #[tauri::command]
 pub fn reveal_path(app: AppHandle, path: String) -> AppResult<()> {
     use tauri_plugin_opener::OpenerExt;
     let target = std::path::PathBuf::from(&path);
-    let dir = if target.is_dir() {
-        target
-    } else {
-        target.parent().map(|p| p.to_path_buf()).unwrap_or(target)
-    };
+    if target.is_dir() {
+        app.opener()
+            .open_path(path, None::<&str>)
+            .map_err(|e| AppError::msg(format!("打开目录失败: {e}")))?;
+        return Ok(());
+    }
+
+    // 文件可能已被用户删掉（导出后又清理了），此时退回打开父目录，不要报错。
+    if target.exists() {
+        if app.opener().reveal_item_in_dir(&target).is_ok() {
+            return Ok(());
+        }
+    }
+    let dir = target
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or(target);
     app.opener()
         .open_path(dir.to_string_lossy(), None::<&str>)
         .map_err(|e| AppError::msg(format!("打开目录失败: {e}")))?;
@@ -1110,6 +1608,282 @@ pub fn open_path(app: AppHandle, path: String) -> AppResult<()> {
         .open_path(path, None::<&str>)
         .map_err(|e| AppError::msg(format!("打开失败: {e}")))?;
     Ok(())
+}
+
+/// 扫描下载目录内的所有已下载作品（供侧边栏「已下载」页面展示）。
+#[tauri::command]
+pub async fn list_downloaded(
+    state: State<'_, AppState>,
+) -> AppResult<crate::download::library::DownloadedLibrary> {
+    let settings = state.settings_snapshot();
+    let root = crate::config::download_root(&settings);
+    let scan_root = root.clone();
+    let mut lib = tokio::task::spawn_blocking(move || crate::download::library::scan_library(&scan_root))
+        .await
+        .map_err(|e| AppError::msg(format!("扫描已下载目录失败: {e}")))?;
+
+    let client = state.download_client.clone();
+    let proxy = state
+        .preview_proxy
+        .get_or_try_init(|| async move { crate::net::preview::PreviewProxy::start(client).await })
+        .await?;
+    proxy.set_library_root(root);
+    lib.thumb_base_url = proxy.thumb_base_url();
+    Ok(lib)
+}
+
+/// 为本地已下载文件生成本机流式预览代理 URL（严格校验路径在下载目录内）。
+#[tauri::command]
+pub async fn preview_local_file(state: State<'_, AppState>, path: String) -> AppResult<String> {
+    let settings = state.settings_snapshot();
+    let root = crate::config::download_root(&settings);
+    let target = crate::download::library::resolve_inside_root(&root, std::path::Path::new(&path))?;
+    let client = state.download_client.clone();
+    let proxy = state
+        .preview_proxy
+        .get_or_try_init(|| async move { crate::net::preview::PreviewProxy::start(client).await })
+        .await?;
+    Ok(proxy.register_local(target))
+}
+
+/// 删除下载目录内选中的本地文件（仅允许删除下载根目录下的文件）。
+#[tauri::command]
+pub async fn delete_downloaded_files(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> AppResult<u32> {
+    let settings = state.settings_snapshot();
+    let root = crate::config::download_root(&settings);
+    tokio::task::spawn_blocking(move || {
+        crate::download::library::delete_files_inside_root(&root, &paths)
+    })
+    .await
+    .map_err(|e| AppError::msg(format!("删除文件失败: {e}")))?
+}
+
+/// 为软件内弹窗预览生成本机流式代理 URL（自动补 Referer/UA 并透传 Range）。
+#[tauri::command]
+pub async fn preview_media_url(state: State<'_, AppState>, url: String) -> AppResult<String> {
+    let trimmed = url.trim().to_string();
+    let parsed = url::Url::parse(&trimmed)
+        .map_err(|e| AppError::msg(format!("链接无效: {e}")))?;
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return Err(AppError::msg("只支持 http/https 链接"));
+    }
+    if !is_douyin_host(&parsed) && !is_media_host(&parsed) {
+        return Err(AppError::msg(format!(
+            "不是抖音链接: {}",
+            parsed.host_str().unwrap_or("")
+        )));
+    }
+    let client = state.download_client.clone();
+    let proxy = state
+        .preview_proxy
+        .get_or_try_init(|| async move { crate::net::preview::PreviewProxy::start(client).await })
+        .await?;
+    Ok(proxy.register(trimmed))
+}
+
+/// 用系统浏览器打开抖音链接（用户主页 / 作品页 / 视频直链）。
+///
+/// 只接受 http/https 且主机是抖音或已知内容域名的地址：这个命令会被前端用
+/// 列表里的数据调用，加一层校验可以避免配置文件里的脏 URL 被直接丢给系统浏览器。
+///
+/// **抖音自己的地址（含 `/aweme/v1/play/`）一律直接交给浏览器**，不做探测。
+/// play 地址是一条 302 链，服务端每次抽到的节点可能不同，浏览器跳完全程能拿到
+/// 内容；而程序探测时只能看到第一跳的 302，用它来判断「能不能播」会误判。
+///
+/// `probe` 只对**裸 CDN 直链**有意义：节点分「可裸开」和「只认站内 Referer」
+/// 两类，探不通就换一条，全不通再用 `fallback`（作品页）兜底。
+#[tauri::command]
+pub async fn open_external(
+    app: AppHandle,
+    url: String,
+    probe: Option<bool>,
+    fallback: Option<String>,
+) -> AppResult<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let trimmed = url.trim().to_string();
+    let parsed = url::Url::parse(&trimmed)
+        .map_err(|e| AppError::msg(format!("链接无效: {e}")))?;
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return Err(AppError::msg("只支持 http/https 链接"));
+    }
+    let douyin = is_douyin_host(&parsed);
+    if !douyin && !is_media_host(&parsed) {
+        return Err(AppError::msg(format!(
+            "不是抖音链接: {}",
+            parsed.host_str().unwrap_or("")
+        )));
+    }
+    let safe_fallback = fallback
+        .map(|f| f.trim().to_string())
+        .filter(|f| url::Url::parse(f).map(|u| is_douyin_host(&u)).unwrap_or(false));
+
+    let target = if douyin || !probe.unwrap_or(false) {
+        // 抖音自己的地址（主页 / 作品页 / play 中转）浏览器能自己走完跳转。
+        trimmed
+    } else {
+        // 裸 CDN 直链：探一次能不能裸开，探不通退回作品页。
+        pick_reachable(&trimmed)
+            .await
+            .or(safe_fallback)
+            .unwrap_or(trimmed)
+    };
+
+    app.opener()
+        .open_url(target, None::<&str>)
+        .map_err(|e| AppError::msg(format!("打开链接失败: {e}")))?;
+    Ok(())
+}
+
+fn is_douyin_host(u: &url::Url) -> bool {
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    host == "douyin.com"
+        || host.ends_with(".douyin.com")
+        || host == "iesdouyin.com"
+        || host.ends_with(".iesdouyin.com")
+}
+
+/// 判断一个地址是不是「内容本身」，而不是中转/页面。
+///
+/// 抖音的 CDN 地址会落在多个域名上：`*.douyinvod.com`、`*.douyinpic.com`
+/// 是自己家的；播放时还会跳到第三方 CDN（`*.zjcdn.com`、`*.bdcgslb.com`
+/// 等），这些也是同一份视频的实体地址。跳转链中间任何一跳的域名都可能
+/// 出现在用户复制出来的链接里，所以这里按「已知内容域名」放行，而不是
+/// 只认抖音自家域名——否则用户贴一条 zjcdn 的直链会被当成非法链接拦掉。
+fn is_media_host(u: &url::Url) -> bool {
+    /// 内容域名：按「等于或点号边界后缀」匹配，避免 `evil.test/x.douyinvod.com`
+    /// 这种把域名塞进路径的地址被误放行。
+    const MEDIA_DOMAINS: &[&str] = &[
+        "douyinvod.com",
+        "douyinpic.com",
+        "douyinstatic.com",
+        "douyincdn.com",
+        "zjcdn.com",
+        "bdcgslb.com",
+        "bytecdn.com",
+        "bytecdn.cn",
+        "bytedance.com",
+        "bytedance.net",
+    ];
+
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    MEDIA_DOMAINS
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
+/// 探一个候选地址，返回它是否能让系统浏览器裸开拿到内容。
+///
+/// 关键点：**不跟随跳转**。跟随跳转的探测会「替浏览器走了一步」——探测时
+/// 中转地址 302 到某个节点并拿到 200，于是把它交出去；浏览器自己再跳一次，
+/// 服务端重新抽签到另一个需要 Referer 的节点就是 403。只有对「内容地址」
+/// 本体的 2xx/206 才算通过。
+async fn probe_ok(cand: &str) -> bool {
+    let Ok(client) = crate::douyin::api::client() else {
+        return false;
+    };
+    if url::Url::parse(cand).map(|u| !is_media_host(&u)).unwrap_or(true) {
+        return false;
+    }
+    // 只要头，不拉整段视频：几 MB 的 body 没必要为了一次探测下载下来。
+    match client.get(cand).header("Range", "bytes=0-0").send().await {
+        Ok(r) => {
+            let code = r.status().as_u16();
+            code == 200 || code == 206
+        }
+        Err(_) => false,
+    }
+}
+
+/// 从候选 URL 列表里挑一个「系统浏览器裸开能拿到内容」的链接。
+///
+/// 抖音视频的 `url_list` 是同一个文件在多个 CDN 节点上的地址，节点分两类：
+/// 一类允许无 Referer 直接访问（域名里通常带 `-weba`），另一类的防盗链要求
+/// 请求必须来自抖音站内，浏览器从地址栏打开会被 403。程序自己发请求时可以
+/// 补 Referer，但系统浏览器补不了，所以这里先探一次。
+///
+/// `/aweme/v1/play/` 这类中转地址**一律不作为候选**：它的 302 目标是服务端
+/// 抽签的，探测时抽到 `-weba` 不代表用户打开时也抽到。必须先把 Location
+/// 解析出来，再对实体地址（及其 `-weba` 变体）逐个验证。
+///
+/// 全部不可达返回 None，由调用方决定兜底（通常是作品页）。
+async fn pick_reachable(primary: &str) -> Option<String> {
+    let parsed = url::Url::parse(primary).ok()?;
+
+    // 先算出「实体地址」列表：中转地址解析出 Location，直链就是它自己。
+    let mut media: Vec<String> = Vec::new();
+    if is_media_host(&parsed) {
+        media.push(primary.to_string());
+    } else if let Some(real) = resolve_play_redirect(primary).await {
+        media.push(real);
+    }
+
+    // 每个实体地址都补一个 `-weba` 变体，并且排在前面：实测同一作品的
+    // url_list 里 `-web` 与 `-weba` 的下标是随机的，但 `-weba` 裸开必 206、
+    // `-web` 裸开必 403，换出来的那个命中率最高。
+    let mut candidates: Vec<String> = Vec::new();
+    for m in &media {
+        if let Some(alt) = swap_to_weba(m) {
+            candidates.push(alt);
+        }
+    }
+    candidates.extend(media);
+
+    for cand in &candidates {
+        if probe_ok(cand).await {
+            return Some(cand.clone());
+        }
+    }
+    None
+}
+
+/// 取 `/aweme/v1/play/` 这类中转地址的 302 目标，不跟随跳转。
+async fn resolve_play_redirect(url: &str) -> Option<String> {
+    // 这里要的是 Location 头本身，所以必须用一个禁止自动跳转的 client；
+    // 共享 client 是跟随跳转的，拿到的会是最终页而不是目标地址。
+    let no_follow = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .ok()?;
+    let resp = no_follow
+        .get(url)
+        .header("Range", "bytes=0-0")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_redirection() {
+        return None;
+    }
+    let location = resp.headers().get("location")?.to_str().ok()?.to_string();
+    // 相对 Location 少见，但拼一下更稳。
+    if location.starts_with("http") {
+        Some(location)
+    } else {
+        url::Url::parse(url).ok()?.join(&location).ok().map(|u| u.to_string())
+    }
+}
+
+/// 把 `v26-web.douyinvod.com` 换成 `v26-weba.douyinvod.com`。
+///
+/// 只改主机名的第一段：`v26-web` → `v26-weba`。没有这个形式的返回 None。
+fn swap_to_weba(raw: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(raw).ok()?;
+    let host = parsed.host_str()?.to_string();
+    let (first, rest) = host.split_once('.')?;
+    if !first.ends_with("-web") {
+        return None;
+    }
+    let swapped = format!("{first}a.{rest}");
+    parsed.set_host(Some(&swapped)).ok()?;
+    Some(parsed.to_string())
+}
+
+/// 用户主页链接。
+pub fn user_home_url(sec_uid: &str) -> String {
+    format!("https://www.douyin.com/user/{sec_uid}")
 }
 
 #[tauri::command]
@@ -1131,3 +1905,152 @@ pub fn open_download_root(app: AppHandle, state: State<'_, AppState>) -> AppResu
     Ok(())
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::{group_rows_by_owner, is_douyin_host, is_media_host, swap_to_weba};
+
+    fn u(s: &str) -> url::Url {
+        url::Url::parse(s).expect("测试用的都是合法 URL")
+    }
+
+    fn task(id: &str, aweme_id: &str, owner: &str) -> crate::models::TaskRow {
+        crate::models::TaskRow {
+            id: id.into(),
+            aweme_id: aweme_id.into(),
+            owner_nickname: owner.into(),
+            owner_unique_id: "111".into(),
+            owner_sec_uid: format!("sec{owner}"),
+            date: "2025-01-01".into(),
+            desc: format!("{aweme_id}-{id}"),
+            mix: String::new(),
+            kind: "image".into(),
+            url: String::new(),
+            play_url: String::new(),
+            preview_url: String::new(),
+            ext: ".jpg".into(),
+            is_image: true,
+            url_hash: "abcd1234".into(),
+            data_size: 0,
+        }
+    }
+
+    fn stat(aweme_id: &str) -> crate::models::AwemeStat {
+        crate::models::AwemeStat {
+            aweme_id: aweme_id.into(),
+            desc: format!("{aweme_id}-stat"),
+            create_time: 1_700_000_000,
+            mix: String::new(),
+            is_album: true,
+            digg: 9,
+            comment: 8,
+            collect: 7,
+            share: 6,
+            recommend: 5,
+            duration: 0,
+        }
+    }
+
+    /// 图集作品在 tasks 里是每张图一条、在 stats 里只有一条，两者长度不等。
+    /// 修复前按下标配对，一条都匹配不上 → groups 为空 → 导出报「没有可导出的作品」。
+    #[test]
+    fn album_expansion_does_not_drop_every_row() {
+        let tasks = vec![
+            task("a-1", "a", "张三"),
+            task("a-2", "a", "张三"),
+            task("a-3", "a", "张三"),
+            task("b-1", "b", "李四"),
+            task("b-2", "b", "李四"),
+        ];
+        let stats = vec![stat("a"), stat("b")];
+        let groups = group_rows_by_owner(&tasks, &stats);
+
+        assert_eq!(groups.len(), 2, "应按两个作者分两组");
+        let total: usize = groups.iter().map(|g| g.rows.len()).sum();
+        assert_eq!(total, 2, "每个作品只占一行，被展开的图集要折叠");
+        // 互动数据必须来自 stats，不能用兜底行把点赞数写成 0
+        assert!(groups.iter().all(|g| g.rows.iter().all(|r| r.digg == 9)));
+    }
+
+    /// stats 缺某条时只给那条兜底，不能把别的作品的互动数据套上去。
+    #[test]
+    fn missing_stat_falls_back_per_row() {
+        let tasks = vec![task("a-1", "a", "张三"), task("b-1", "b", "张三")];
+        let stats = vec![stat("a")]; // 只有 a 有统计
+        let groups = group_rows_by_owner(&tasks, &stats);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].rows.len(), 2, "两条作品都要出现");
+        let a = groups[0].rows.iter().find(|r| r.desc.starts_with("a")).expect("a 行");
+        let b = groups[0].rows.iter().find(|r| r.desc.starts_with("b")).expect("b 行");
+        assert_eq!(a.digg, 9, "有统计的用真实点赞数");
+        assert_eq!(b.digg, 0, "没统计的只能是 0，不能借用 a 的");
+    }
+
+    /// stats 全空时也要能导出，且每个作品仍只占一行。
+    #[test]
+    fn empty_stats_still_exports_every_aweme_once() {
+        let tasks = vec![task("a-1", "a", "张三"), task("a-2", "a", "张三")];
+        let groups = group_rows_by_owner(&tasks, &[]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].rows.len(), 1, "同一 aweme_id 仍只占一行");
+    }
+
+    #[test]
+    fn media_host_accepts_cdn_and_rejects_pages() {
+        assert!(is_media_host(&u("https://v26-weba.douyinvod.com/a.mp4")));
+        assert!(is_media_host(&u("https://p3-pc.douyinpic.com/img/x.jpeg")));
+        // 中转与页面不是内容本体：交给浏览器会再跳一次或直接渲染 HTML。
+        assert!(!is_media_host(&u("https://www.douyin.com/aweme/v1/play/?video_id=1")));
+        assert!(!is_media_host(&u("https://www.douyin.com/video/7000000000000000000")));
+    }
+
+    #[test]
+    fn media_host_covers_third_party_cdn_hops() {
+        // play 地址的 302 链会经过第三方 CDN：用户复制出来的链接可能落在这些
+        // 域名上，拦掉就会报「不是抖音链接」。
+        assert!(is_media_host(&u("https://v5-hl-mly-ov.zjcdn.com/x.mp4")));
+        assert!(is_media_host(&u("https://1AAAPDVQ.bdcgslb.com/v5-e.douyinvod.com/x.mp4")));
+        assert!(is_media_host(&u("https://v5-e.douyinvod.com/x.mp4")));
+        // 只是路径里带域名的外部地址仍然要拒绝。
+        assert!(!is_media_host(&u("https://evil.test/x.douyinvod.com/a.mp4")));
+        assert!(!is_media_host(&u("https://evil.test/?u=https://v5-e.douyinvod.com")));
+    }
+
+    #[test]
+    fn allowed_host_covers_pages_and_cdn() {
+        // 作品页/主页在中转域名上，直链在 CDN 域名上，两类都要放行：
+        // 前端传 `row.url` 时就是 CDN 地址，只认 douyin.com 会把它挡掉。
+        assert!(is_douyin_host(&u("https://www.douyin.com/user/x")));
+        assert!(is_douyin_host(&u("https://www.douyin.com/aweme/v1/play/?video_id=1")));
+        assert!(is_media_host(&u("https://v26-weba.douyinvod.com/a.mp4")));
+        assert!(!is_douyin_host(&u("https://v26-weba.douyinvod.com/a.mp4")));
+        assert!(!is_douyin_host(&u("https://notdouyin.com/x")));
+        assert!(!is_douyin_host(&u("https://douyin.com.evil.test/x")));
+        assert!(!is_media_host(&u("https://evil.test/v26-weba.douyinvod.com/a.mp4")));
+    }
+
+    #[test]
+    fn weba_swap_flips_only_the_first_label() {
+        let raw = "https://v26-web.douyinvod.com/abc/def/video/tos/cn/x.mp4?br=579&bt=579";
+        let got = swap_to_weba(raw).expect("应能换出 -weba 变体");
+        assert_eq!(
+            got,
+            "https://v26-weba.douyinvod.com/abc/def/video/tos/cn/x.mp4?br=579&bt=579"
+        );
+    }
+
+    #[test]
+    fn weba_swap_keeps_port_and_other_labels() {
+        let got = swap_to_weba("https://v11-web.douyinvod.com:8443/p?x=1").expect("应能换");
+        assert!(got.starts_with("https://v11-weba.douyinvod.com:8443/"), "got={got}");
+    }
+
+    #[test]
+    fn weba_swap_rejects_non_matching_hosts() {
+        // 已经是 -weba 的不再叠加，普通域名不动，非 http 地址不动。
+        assert!(swap_to_weba("https://v26-weba.douyinvod.com/x.mp4").is_none());
+        assert!(swap_to_weba("https://www.douyin.com/aweme/v1/play/?video_id=1").is_none());
+        assert!(swap_to_weba("not a url").is_none());
+        assert!(swap_to_weba("https://localhost/x").is_none());
+    }
+}

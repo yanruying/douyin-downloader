@@ -978,12 +978,13 @@ dependencies = [
 
 [[package]]
 name = "douyin-downloader"
-version = "4.0.2"
+version = "4.1.10"
 dependencies = [
  "chrono",
  "futures-util",
  "md-5",
  "percent-encoding",
+ "png",
  "rand 0.9.5",
  "regex",
  "reqwest",
@@ -999,6 +1000,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
+ "windows",
 ]
 
 [[package]]

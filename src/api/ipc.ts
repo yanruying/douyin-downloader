@@ -2,13 +2,16 @@
 
 import { invoke } from '@tauri-apps/api/core'
 import type {
+  AccountView,
   AppError,
   ProfileInfo,
   BusyState,
   CookieState,
+  DownloadedLibrary,
   DownloadSummary,
   ExportResult,
   FetchMode,
+  FollowingGroup,
   InitPayload,
   LoginResult,
   ModeState,
@@ -47,12 +50,20 @@ export const api = {
   checkCookie: () => call<CookieState>('check_cookie'),
   setCookie: (cookie: string) => call<CookieState>('set_cookie', { cookie }),
   logout: () => call<void>('logout'),
+  listAccounts: () => call<AccountView[]>('list_accounts'),
+  switchAccount: (id: string) => call<AccountView[]>('switch_account', { id }),
+  removeAccount: (id: string) => call<AccountView[]>('remove_account', { id }),
   lookupProfile: (secUid: string) => call<ProfileInfo>('lookup_profile', { secUid }),
+
+  /** 读当前账号缓存的关注列表 */
+  getFollowing: () => call<FollowingGroup>('get_following'),
+  /** 抓当前账号自己的关注列表并覆盖本地缓存 */
+  refreshFollowing: () => call<FollowingGroup>('refresh_following'),
 
   startFetch: (url: string, mode: FetchMode) =>
     call<StartAck>('start_fetch', { req: { url, mode } }),
-  batchFetch: (urls: string[], mode: FetchMode) =>
-    call<StartAck>('batch_fetch', { req: { urls, mode } }),
+  batchFetch: (urls: string[], mode: FetchMode, remember = true) =>
+    call<StartAck>('batch_fetch', { req: { urls, mode, remember } }),
   stopFetch: (mode: FetchMode) => call<void>('stop_fetch', { mode }),
 
   startDownload: (mode: FetchMode, ids: string[]) =>
@@ -74,6 +85,18 @@ export const api = {
   openDownloadRoot: () => call<void>('open_download_root'),
   revealPath: (path: string) => call<void>('reveal_path', { path }),
   openPath: (path: string) => call<void>('open_path', { path }),
+  /** 用系统浏览器打开抖音链接（会校验域名） */
+  openExternal: (url: string, probe = false, fallback = '') =>
+    call<void>('open_external', { url, probe, fallback: fallback || null }),
+  /** 为软件内弹窗预览生成本机流式代理 URL（自动补 Referer 并透传 Range） */
+  previewMediaUrl: (url: string) => call<string>('preview_media_url', { url }),
+  /** 扫描下载目录内的全部已下载作品 */
+  listDownloaded: () => call<DownloadedLibrary>('list_downloaded'),
+  /** 为本地已下载文件生成本机流式预览 URL */
+  previewLocalFile: (path: string) => call<string>('preview_local_file', { path }),
+  /** 安全删除下载目录内选中的本地文件 */
+  deleteDownloadedFiles: (paths: string[]) =>
+    call<number>('delete_downloaded_files', { paths }),
 }
 
 export type { DownloadSummary }
