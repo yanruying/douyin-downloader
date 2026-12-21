@@ -41,7 +41,7 @@ const MENU_W = 148
 
 function open(clientX: number, clientY: number, withRow: boolean) {
   showRowActions.value = withRow
-  const menuH = withRow ? 5 * 34 + 17 : 3 * 34 + 8
+  const menuH = withRow ? 5 * 34 + 26 : 3 * 34 + 17
   // 贴边翻转：菜单不能超出窗口
   const maxX = window.innerWidth - MENU_W - 4
   const maxY = window.innerHeight - menuH - 4
@@ -65,7 +65,7 @@ function onContextMenu(e: MouseEvent) {
     return
   }
   e.preventDefault()
-  const onRow = !!target?.closest?.('tbody tr') && !!props.row
+  const onRow = !!target?.closest?.('tbody tr, .task-card') && !!props.row
   open(e.clientX, e.clientY, onRow)
 }
 
@@ -129,10 +129,6 @@ onUnmounted(() => {
         </button>
         <div class="ctx-sep" />
       </template>
-      <button class="ctx-item" :disabled="disabled" @click="run('clear')">
-        <el-icon :size="14"><Delete /></el-icon>
-        清空列表
-      </button>
       <button class="ctx-item" :disabled="disabled" @click="run('selectAll')">
         <el-icon :size="14"><Select /></el-icon>
         全选
@@ -140,6 +136,11 @@ onUnmounted(() => {
       <button class="ctx-item" :disabled="disabled" @click="run('invert')">
         <el-icon :size="14"><Switch /></el-icon>
         反选
+      </button>
+      <div class="ctx-sep" />
+      <button class="ctx-item danger" :disabled="disabled" @click="run('clear')">
+        <el-icon :size="14"><Delete /></el-icon>
+        清空列表
       </button>
     </div>
   </teleport>
@@ -183,6 +184,15 @@ onUnmounted(() => {
 .ctx-item:hover:not(:disabled) {
   background: #ecf5ff;
   color: #409eff;
+}
+
+.ctx-item.danger {
+  color: #f56c6c;
+}
+
+.ctx-item.danger:hover:not(:disabled) {
+  background: #fef0f0;
+  color: #f56c6c;
 }
 
 .ctx-item:disabled {

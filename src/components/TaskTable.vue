@@ -13,15 +13,17 @@
 // 渲染也做窗口化：默认只渲染前 RENDER_STEP 行，滚到底部再追加。
 // 几千行 DOM 一次性铺出来同样会卡住，而列表本身还在继续增量到达。
 
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import type { TaskRow, TaskKind } from '@/types/models'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import type { FetchMode, TaskRow, TaskKind } from '@/types/models'
 import { KIND_LABEL } from '@/types/models'
-import { computeMarqueeBox, filterTasks } from '@/utils/filter'
+import { computeMarqueeBox, FILTER_NONE, filterTasks } from '@/utils/filter'
 import type { Bounds, RectBox } from '@/utils/filter'
 import { applyCheckboxClick, applyRowClick } from '@/utils/selection'
 
 const props = defineProps<{
   rows: TaskRow[]
+  mode?: FetchMode
+  viewMode?: 'list' | 'grid'
   search?: string
   disabled: boolean
 }>()
@@ -36,7 +38,94 @@ const emit = defineEmits<{
 }>()
 
 const wrapRef = ref<HTMLElement>()
+const tableRef = ref<{ doLayout?: () => void }>()
+const gridWrapRef = ref<HTMLElement>()
+const gridScrollRef = ref<HTMLElement>()
+const activeView = computed<'list' | 'grid'>(() => props.viewMode ?? 'list')
+const listMounted = ref(activeView.value === 'list')
+const gridMounted = ref(activeView.value === 'grid')
+const coverBroken = ref<Record<string, boolean>>({})
+
 const typeFilter = ref<TaskKind[]>(['video', 'image', 'live'])
+/** 合集筛选：null 表示全部（不筛选）；数组表示仅保留选中合集（FILTER_NONE 表示未加入合集） */
+const mixFilter = ref<string[] | null>(null)
+const mixSearch = ref('')
+/** 收藏夹筛选：null 表示全部（不筛选）；数组表示仅保留选中收藏夹（FILTER_NONE 表示未分类） */
+const folderFilter = ref<string[] | null>(null)
+const folderSearch = ref('')
+
+const showFolderCol = computed(() => props.mode === 'collect')
+
+interface FacetOption {
+  value: string
+  label: string
+  count: number
+}
+
+const mixOptions = computed<FacetOption[]>(() => {
+  const counts = new Map<string, number>()
+  let noneCount = 0
+  for (const r of props.rows) {
+    const m = r.mix?.trim()
+    if (!m) noneCount += 1
+    else counts.set(m, (counts.get(m) ?? 0) + 1)
+  }
+  const items: FacetOption[] = [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN'))
+    .map(([value, count]) => ({ value, label: value, count }))
+  if (noneCount > 0) {
+    items.push({ value: FILTER_NONE, label: '未加入合集', count: noneCount })
+  }
+  return items
+})
+
+const filteredMixOptions = computed(() => {
+  const q = mixSearch.value.trim().toLowerCase()
+  if (!q) return mixOptions.value
+  return mixOptions.value.filter((o) => o.label.toLowerCase().includes(q))
+})
+
+const mixCheckedModel = computed<string[]>({
+  get: () => mixFilter.value ?? mixOptions.value.map((o) => o.value),
+  set: (vals) => {
+    const all = mixOptions.value.length
+    mixFilter.value = vals.length >= all ? null : vals
+  },
+})
+
+const folderOptions = computed<FacetOption[]>(() => {
+  const counts = new Map<string, number>()
+  let noneCount = 0
+  for (const r of props.rows) {
+    const fs = r.folders?.filter(Boolean) ?? []
+    if (!fs.length) {
+      noneCount += 1
+    } else {
+      for (const f of fs) counts.set(f, (counts.get(f) ?? 0) + 1)
+    }
+  }
+  const items: FacetOption[] = [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN'))
+    .map(([value, count]) => ({ value, label: value, count }))
+  if (noneCount > 0) {
+    items.push({ value: FILTER_NONE, label: '未分类', count: noneCount })
+  }
+  return items
+})
+
+const filteredFolderOptions = computed(() => {
+  const q = folderSearch.value.trim().toLowerCase()
+  if (!q) return folderOptions.value
+  return folderOptions.value.filter((o) => o.label.toLowerCase().includes(q))
+})
+
+const folderCheckedModel = computed<string[]>({
+  get: () => folderFilter.value ?? folderOptions.value.map((o) => o.value),
+  set: (vals) => {
+    const all = folderOptions.value.length
+    folderFilter.value = vals.length >= all ? null : vals
+  },
+})
 
 /** 选中集合。整体替换而不是原地改，才能被 Vue 追踪。 */
 const selected = ref<Set<string>>(new Set())
@@ -45,16 +134,24 @@ let anchorIndex: number | null = null
 /** 最近一次点击复选框时是否按住 Shift（el-checkbox 的 @change 不带原生事件） */
 let checkboxShiftDown = false
 
-/** 已渲染行数窗口 */
+/** 已渲染行数窗口（列表与大图标独立上限） */
 const RENDER_STEP = 150
+const GRID_STEP = 36
 const renderLimit = ref(RENDER_STEP)
+const gridLimit = ref(GRID_STEP)
 
-const visibleRows = computed(() => filterTasks(props.rows, typeFilter.value, props.search ?? ''))
+const visibleRows = computed(() =>
+  filterTasks(props.rows, typeFilter.value, props.search ?? '', {
+    mixes: mixFilter.value,
+    folders: showFolderCol.value ? folderFilter.value : null,
+  }),
+)
 const renderedRows = computed(() => visibleRows.value.slice(0, renderLimit.value))
+const renderedGridRows = computed(() => visibleRows.value.slice(0, gridLimit.value))
 const emptyText = computed(() => {
   if (!props.rows.length) return '还没有作品，先获取一次'
   if (props.search?.trim()) return '没有匹配的作品'
-  return '当前类型过滤下没有作品'
+  return '当前筛选条件下没有作品'
 })
 
 const allSelected = computed(() => {
@@ -168,10 +265,11 @@ let downCtrl = false
 let downShift = false
 
 function getScrollWrap(): HTMLElement | null {
+  if (activeView.value === 'grid') return gridScrollRef.value ?? null
   return wrapRef.value?.querySelector<HTMLElement>('.el-scrollbar__wrap') ?? null
 }
 
-/** 表格主体可视区（不含表头与滚动条），选框严格裁切在它内部 */
+/** 表格/网格主体可视区（不含表头与滚动条），选框严格裁切在它内部 */
 function getBodyBounds(): Bounds | null {
   const scroll = getScrollWrap()
   if (!scroll) return null
@@ -184,11 +282,18 @@ function getBodyBounds(): Bounds | null {
   }
 }
 
-/**
- * 由屏幕坐标定位行号。
- * el-table 渲染的 tbody tr 不带 data-row-key 属性，
- * 因此按 DOM 顺序索引再映射到 renderedRows。
- */
+function gridCardIndexAt(clientX: number, clientY: number): number {
+  const cards = gridWrapRef.value?.querySelectorAll<HTMLElement>('.task-card')
+  if (!cards?.length) return -1
+  for (let i = 0; i < cards.length; i++) {
+    const r = cards[i].getBoundingClientRect()
+    if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
+      return i
+    }
+  }
+  return -1
+}
+
 function rowIndexAt(clientY: number): number {
   const rows = wrapRef.value?.querySelectorAll<HTMLElement>('tbody tr')
   if (!rows?.length) return -1
@@ -199,7 +304,6 @@ function rowIndexAt(clientY: number): number {
   return -1
 }
 
-/** 与纵向区间 [y1, y2] 相交的行索引范围（含端点，自动处理上下方向） */
 function rowRange(y1: number, y2: number): [number, number] {
   const lo = Math.min(y1, y2)
   const hi = Math.max(y1, y2)
@@ -236,13 +340,32 @@ function updateDragSelection() {
     )
   }
 
-  const [first, last] = rowRange(anchorScreenY, lastClientY)
   const next = new Set(dragBase)
-  if (first >= 0) {
-    // DOM 行序与 renderedRows 一一对应（el-table 按 :data 顺序渲染）
-    for (let i = first; i <= last; i++) {
-      const row = renderedRows.value[i]
-      if (row) next.add(row.id)
+  if (activeView.value === 'grid') {
+    if (didDrag.value) {
+      const loX = Math.min(startClientX, lastClientX)
+      const hiX = Math.max(startClientX, lastClientX)
+      const loY = Math.min(anchorScreenY, lastClientY)
+      const hiY = Math.max(anchorScreenY, lastClientY)
+      const cards = gridWrapRef.value?.querySelectorAll<HTMLElement>('.task-card')
+      if (cards?.length) {
+        for (let i = 0; i < cards.length; i++) {
+          const r = cards[i].getBoundingClientRect()
+          if (r.right >= loX && r.left <= hiX && r.bottom >= loY && r.top <= hiY) {
+            const row = renderedGridRows.value[i]
+            if (row) next.add(row.id)
+          }
+        }
+      }
+    }
+  } else {
+    const [first, last] = rowRange(anchorScreenY, lastClientY)
+    if (first >= 0) {
+      // DOM 行序与 renderedRows 一一对应（el-table 按 :data 顺序渲染）
+      for (let i = first; i <= last; i++) {
+        const row = renderedRows.value[i]
+        if (row) next.add(row.id)
+      }
     }
   }
   // 拖拽过程中不 emit：一次拖拽会触发几十次 mousemove，
@@ -293,14 +416,18 @@ function ensureAutoScroll() {
 }
 
 function onMouseDown(e: MouseEvent) {
-  // 只处理表格主体内的左键点击/拖拽；点到复选框/表头/滚动条就交给原生行为
-  if (e.button !== 0 || props.disabled || !renderedRows.value.length) return
+  // 只处理表格/网格主体内的左键点击/拖拽；点到复选框/表头/滚动条/按钮就交给原生行为
+  const currentList = activeView.value === 'grid' ? renderedGridRows.value : renderedRows.value
+  if (e.button !== 0 || props.disabled || !currentList.length) return
   const target = e.target as HTMLElement
   if (
     target.closest('.el-checkbox') ||
     target.closest('th') ||
     target.closest('.el-table__header') ||
-    target.closest('.el-scrollbar__bar')
+    target.closest('.grid-filter-bar') ||
+    target.closest('.el-scrollbar__bar') ||
+    target.closest('.card-check-btn') ||
+    target.closest('.card-play-btn')
   ) {
     return
   }
@@ -316,7 +443,10 @@ function onMouseDown(e: MouseEvent) {
     return
   }
 
-  const hitIdx = rowIndexAt(e.clientY)
+  const hitIdx =
+    activeView.value === 'grid'
+      ? gridCardIndexAt(e.clientX, e.clientY)
+      : rowIndexAt(e.clientY)
   const ctrl = e.ctrlKey || e.metaKey
   const shift = e.shiftKey
 
@@ -432,9 +562,39 @@ function onScroll(e: Event) {
   renderLimit.value = Math.min(visibleRows.value.length, renderLimit.value + RENDER_STEP)
 }
 
+function onGridScroll(e: Event) {
+  const el = e.target as HTMLElement
+  if (!el) return
+  if (el.scrollTop + el.clientHeight < el.scrollHeight - 360) return
+  if (gridLimit.value >= visibleRows.value.length) return
+  gridLimit.value = Math.min(visibleRows.value.length, gridLimit.value + GRID_STEP)
+}
+
+function onCoverError(id: string) {
+  coverBroken.value[id] = true
+}
+
+function bindTableScroll() {
+  const body = wrapRef.value?.querySelector<HTMLElement>('.el-scrollbar__wrap')
+  body?.removeEventListener('scroll', onScroll)
+  body?.addEventListener('scroll', onScroll, { passive: true })
+}
+
+watch(activeView, (mode) => {
+  if (mode === 'list') listMounted.value = true
+  else gridMounted.value = true
+  void nextTick(() => {
+    if (mode === 'list') {
+      bindTableScroll()
+      tableRef.value?.doLayout?.()
+    }
+  })
+})
+
 // 过滤或搜索变化：把不可见行移出选择，并把渲染窗口回到初始步长
-watch([typeFilter, () => props.search ?? ''], () => {
+watch([typeFilter, mixFilter, folderFilter, () => props.search ?? ''], () => {
   renderLimit.value = RENDER_STEP
+  gridLimit.value = GRID_STEP
   anchorIndex = null
   if (props.disabled || !selected.value.size) return
   const keep = new Set(visibleRows.value.map((r) => r.id))
@@ -449,21 +609,40 @@ watch(
   { immediate: true },
 )
 
-// 数据被整体替换（重新抓取/清空）时复位选择与渲染窗口
+// 数据被整体替换（重新抓取/清空）时复位选择、筛选项与渲染窗口
 watch(
   () => props.rows,
   () => {
     anchorIndex = null
     if (selected.value.size) commit(new Set())
+    mixFilter.value = null
+    mixSearch.value = ''
+    folderFilter.value = null
+    folderSearch.value = ''
+    coverBroken.value = {}
     renderLimit.value = RENDER_STEP
+    gridLimit.value = GRID_STEP
   },
 )
 
-// 类型过滤把行数压到窗口以内时，把窗口收回初始值，
-// 否则切回全类型会一次性铺出之前累积的渲染量
+// 切换模式时清空合集/收藏夹筛选
+watch(
+  () => props.mode,
+  () => {
+    mixFilter.value = null
+    mixSearch.value = ''
+    folderFilter.value = null
+    folderSearch.value = ''
+  },
+)
+
+// 过滤把行数压到窗口以内时，把窗口收回初始值
 watch(visibleRows, (rows) => {
   if (renderLimit.value > RENDER_STEP && rows.length < renderLimit.value) {
     renderLimit.value = Math.max(RENDER_STEP, Math.min(rows.length, renderLimit.value))
+  }
+  if (gridLimit.value > GRID_STEP && rows.length < gridLimit.value) {
+    gridLimit.value = Math.max(GRID_STEP, Math.min(rows.length, gridLimit.value))
   }
 })
 
@@ -506,6 +685,9 @@ function onRowContextMenu(row: TaskRow) {
 <template>
   <div ref="wrapRef" class="table-wrap" @mousedown="onMouseDown">
     <el-table
+      v-if="listMounted"
+      v-show="activeView === 'list'"
+      ref="tableRef"
       :data="renderedRows"
       height="100%"
       size="small"
@@ -539,12 +721,106 @@ function onRowContextMenu(row: TaskRow) {
       </el-table-column>
       <el-table-column label="#" type="index" width="52" align="center" />
       <el-table-column prop="date" label="发布日期" width="100" align="center" />
-      <el-table-column prop="desc" label="描述" min-width="280">
+      <el-table-column prop="desc" label="描述" min-width="260">
         <template #default="{ row }">
           <div class="cell-wrap">{{ row.desc }}</div>
         </template>
       </el-table-column>
-      <el-table-column prop="mix" label="合集" width="110" show-overflow-tooltip />
+
+      <!-- 收藏夹列（仅收藏模式显示，位于【合集】左侧） -->
+      <el-table-column
+        v-if="showFolderCol"
+        label="收藏夹"
+        width="116"
+        show-overflow-tooltip
+      >
+        <template #header>
+          <el-popover
+            placement="bottom"
+            :width="200"
+            trigger="click"
+            :disabled="disabled || folderOptions.length === 0"
+          >
+            <template #reference>
+              <span class="type-header" :class="{ active: folderFilter !== null }">
+                收藏夹
+                <el-icon :size="12"><ArrowDown /></el-icon>
+              </span>
+            </template>
+            <div class="facet-panel">
+              <el-input
+                v-if="folderOptions.length > 6"
+                v-model="folderSearch"
+                size="small"
+                placeholder="搜索收藏夹"
+                clearable
+                class="facet-search"
+              />
+              <div class="facet-actions">
+                <el-button link type="primary" size="small" @click="folderFilter = null">全部</el-button>
+                <el-button link type="info" size="small" @click="folderFilter = []">清空</el-button>
+              </div>
+              <el-checkbox-group v-model="folderCheckedModel" class="filter-group facet-scroll">
+                <el-checkbox
+                  v-for="opt in filteredFolderOptions"
+                  :key="opt.value"
+                  :value="opt.value"
+                >
+                  <span class="facet-label">{{ opt.label }}</span>
+                  <span class="facet-count">{{ opt.count }}</span>
+                </el-checkbox>
+              </el-checkbox-group>
+            </div>
+          </el-popover>
+        </template>
+        <template #default="{ row }">
+          <span v-if="row.folders?.length">{{ row.folders.join('、') }}</span>
+        </template>
+      </el-table-column>
+
+      <!-- 合集列（带倒三角多选筛选） -->
+      <el-table-column prop="mix" label="合集" width="116" show-overflow-tooltip>
+        <template #header>
+          <el-popover
+            placement="bottom"
+            :width="200"
+            trigger="click"
+            :disabled="disabled || mixOptions.length === 0"
+          >
+            <template #reference>
+              <span class="type-header" :class="{ active: mixFilter !== null }">
+                合集
+                <el-icon :size="12"><ArrowDown /></el-icon>
+              </span>
+            </template>
+            <div class="facet-panel">
+              <el-input
+                v-if="mixOptions.length > 6"
+                v-model="mixSearch"
+                size="small"
+                placeholder="搜索合集"
+                clearable
+                class="facet-search"
+              />
+              <div class="facet-actions">
+                <el-button link type="primary" size="small" @click="mixFilter = null">全部</el-button>
+                <el-button link type="info" size="small" @click="mixFilter = []">清空</el-button>
+              </div>
+              <el-checkbox-group v-model="mixCheckedModel" class="filter-group facet-scroll">
+                <el-checkbox
+                  v-for="opt in filteredMixOptions"
+                  :key="opt.value"
+                  :value="opt.value"
+                >
+                  <span class="facet-label">{{ opt.label }}</span>
+                  <span class="facet-count">{{ opt.count }}</span>
+                </el-checkbox>
+              </el-checkbox-group>
+            </div>
+          </el-popover>
+        </template>
+      </el-table-column>
+
       <el-table-column label="类型" width="88" align="center" header-align="center">
         <template #header>
           <!-- 用 el-popover + checkbox-group 而不是 el-dropdown:
@@ -557,7 +833,7 @@ function onRowContextMenu(row: TaskRow) {
             :disabled="disabled"
           >
             <template #reference>
-              <span class="type-header">
+              <span class="type-header" :class="{ active: typeFilter.length < 3 }">
                 类型
                 <el-icon :size="12"><ArrowDown /></el-icon>
               </span>
@@ -579,6 +855,195 @@ function onRowContextMenu(row: TaskRow) {
         </template>
       </el-table-column>
     </el-table>
+
+    <!-- 大图标缩略图视图：懒挂载 + v-show 瞬切 + 首屏 36 张渐进加载 + loading="lazy" -->
+    <div
+      v-if="gridMounted"
+      v-show="activeView === 'grid'"
+      ref="gridWrapRef"
+      class="grid-wrap"
+    >
+      <!-- 与表格表头保持一致的筛选条：收藏夹 / 合集 / 类型 -->
+      <div class="grid-filter-bar">
+        <el-popover
+          v-if="showFolderCol"
+          placement="bottom-start"
+          :width="200"
+          trigger="click"
+          :disabled="disabled || folderOptions.length === 0"
+        >
+          <template #reference>
+            <button
+              type="button"
+              class="grid-filter-btn"
+              :class="{ active: folderFilter !== null }"
+              :disabled="disabled || folderOptions.length === 0"
+            >
+              <span>收藏夹</span>
+              <span v-if="folderFilter !== null" class="gf-badge">{{ folderFilter.length }}</span>
+              <el-icon :size="12"><ArrowDown /></el-icon>
+            </button>
+          </template>
+          <div class="facet-panel">
+            <el-input
+              v-if="folderOptions.length > 6"
+              v-model="folderSearch"
+              size="small"
+              placeholder="搜索收藏夹"
+              clearable
+              class="facet-search"
+            />
+            <div class="facet-actions">
+              <el-button link type="primary" size="small" @click="folderFilter = null">全部</el-button>
+              <el-button link type="info" size="small" @click="folderFilter = []">清空</el-button>
+            </div>
+            <el-checkbox-group v-model="folderCheckedModel" class="filter-group facet-scroll">
+              <el-checkbox
+                v-for="opt in filteredFolderOptions"
+                :key="opt.value"
+                :value="opt.value"
+              >
+                <span class="facet-label">{{ opt.label }}</span>
+                <span class="facet-count">{{ opt.count }}</span>
+              </el-checkbox>
+            </el-checkbox-group>
+          </div>
+        </el-popover>
+
+        <el-popover
+          placement="bottom-start"
+          :width="200"
+          trigger="click"
+          :disabled="disabled || mixOptions.length === 0"
+        >
+          <template #reference>
+            <button
+              type="button"
+              class="grid-filter-btn"
+              :class="{ active: mixFilter !== null }"
+              :disabled="disabled || mixOptions.length === 0"
+            >
+              <span>合集</span>
+              <span v-if="mixFilter !== null" class="gf-badge">{{ mixFilter.length }}</span>
+              <el-icon :size="12"><ArrowDown /></el-icon>
+            </button>
+          </template>
+          <div class="facet-panel">
+            <el-input
+              v-if="mixOptions.length > 6"
+              v-model="mixSearch"
+              size="small"
+              placeholder="搜索合集"
+              clearable
+              class="facet-search"
+            />
+            <div class="facet-actions">
+              <el-button link type="primary" size="small" @click="mixFilter = null">全部</el-button>
+              <el-button link type="info" size="small" @click="mixFilter = []">清空</el-button>
+            </div>
+            <el-checkbox-group v-model="mixCheckedModel" class="filter-group facet-scroll">
+              <el-checkbox
+                v-for="opt in filteredMixOptions"
+                :key="opt.value"
+                :value="opt.value"
+              >
+                <span class="facet-label">{{ opt.label }}</span>
+                <span class="facet-count">{{ opt.count }}</span>
+              </el-checkbox>
+            </el-checkbox-group>
+          </div>
+        </el-popover>
+
+        <el-popover
+          placement="bottom-start"
+          :width="140"
+          trigger="click"
+          :disabled="disabled"
+        >
+          <template #reference>
+            <button
+              type="button"
+              class="grid-filter-btn"
+              :class="{ active: typeFilter.length < 3 }"
+              :disabled="disabled"
+            >
+              <span>类型</span>
+              <span v-if="typeFilter.length < 3" class="gf-badge">{{ typeFilter.length }}</span>
+              <el-icon :size="12"><ArrowDown /></el-icon>
+            </button>
+          </template>
+          <el-checkbox-group v-model="typeFilter" class="filter-group">
+            <el-checkbox
+              v-for="k in (['video', 'image', 'live'] as TaskKind[])"
+              :key="k"
+              :value="k"
+              :label="KIND_LABEL[k]"
+            />
+          </el-checkbox-group>
+        </el-popover>
+      </div>
+
+      <div
+        ref="gridScrollRef"
+        class="grid-scroll"
+        @scroll.passive="onGridScroll"
+      >
+        <div v-if="renderedGridRows.length === 0" class="grid-empty">
+          {{ emptyText }}
+        </div>
+        <div v-else class="icon-grid">
+          <div
+            v-for="row in renderedGridRows"
+            :key="row.id"
+            class="task-card"
+            :class="{ selected: selected.has(row.id) }"
+            @click="onRowClick(row, null, $event)"
+            @contextmenu="onRowContextMenu(row)"
+          >
+            <div class="thumb-box">
+              <img
+                v-if="row.coverUrl && !coverBroken[row.id]"
+                :src="row.coverUrl"
+                class="thumb-img"
+                loading="lazy"
+                decoding="async"
+                referrerpolicy="no-referrer"
+                draggable="false"
+                :alt="row.desc"
+                @error="onCoverError(row.id)"
+              />
+              <div v-else class="thumb-placeholder">
+                <el-icon :size="32">
+                  <Picture v-if="row.kind === 'image'" />
+                  <VideoPlay v-else />
+                </el-icon>
+              </div>
+
+              <button
+                v-if="row.kind !== 'image'"
+                type="button"
+                class="card-play-btn"
+                title="预览播放"
+                @click.stop="emit('preview', row)"
+              >
+                <el-icon :size="22"><CaretRight /></el-icon>
+              </button>
+            </div>
+
+            <div class="card-body">
+              <div class="card-title" :title="row.desc">{{ row.desc }}</div>
+              <div class="card-meta">
+                <span class="card-kind-pill" :class="`kind-${row.kind}`">
+                  {{ KIND_LABEL[row.kind as TaskKind] }}
+                </span>
+                <span class="card-sub">{{ row.mix || row.folders?.join('、') || '' }}</span>
+                <span class="card-date mono">{{ row.date }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
 
     <div
       v-if="marqueeBox"
@@ -631,8 +1096,223 @@ function onRowContextMenu(row: TaskRow) {
   vertical-align: middle;
 }
 
-.type-header:hover {
+.type-header:hover,
+.type-header.active {
   color: #409eff;
+}
+
+.grid-wrap {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+  border: 1px solid #e4e7ed;
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.grid-filter-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: #fafafa;
+  border-bottom: 1px solid #ebeef5;
+}
+
+.grid-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border: 1px solid #dcdfe6;
+  border-radius: 4px;
+  background: #fff;
+  color: #606266;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.12s, color 0.12s, background 0.12s;
+}
+
+.grid-filter-btn:hover:not(:disabled) {
+  border-color: #c6e2ff;
+  color: #409eff;
+}
+
+.grid-filter-btn.active {
+  border-color: #409eff;
+  background: #ecf5ff;
+  color: #409eff;
+}
+
+.grid-filter-btn:disabled {
+  color: #c0c4cc;
+  cursor: not-allowed;
+}
+
+.gf-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: #409eff;
+  color: #fff;
+  font-size: 10px;
+  line-height: 1;
+}
+
+.grid-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px;
+}
+
+.grid-empty {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #909399;
+  font-size: 13px;
+}
+
+.icon-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(172px, 1fr));
+  gap: 10px;
+}
+
+.task-card {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid #e4e7ed;
+  border-radius: 6px;
+  background: #fff;
+  overflow: hidden;
+  cursor: pointer;
+  content-visibility: auto;
+  contain-intrinsic-size: 256px;
+  transition: border-color 0.12s, box-shadow 0.12s;
+}
+
+.task-card:hover {
+  border-color: #c6e2ff;
+  box-shadow: 0 2px 8px rgba(64, 158, 255, 0.12);
+}
+
+.task-card.selected {
+  border-color: #409eff;
+  box-shadow: 0 0 0 2px #409eff, 0 4px 12px rgba(64, 158, 255, 0.16);
+  background: #ecf5ff;
+}
+
+.thumb-box {
+  position: relative;
+  aspect-ratio: 3 / 4;
+  background: #f5f7fa;
+  overflow: hidden;
+}
+
+.thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.thumb-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #c0c4cc;
+}
+
+.card-kind-pill {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 10px;
+  line-height: 1.3;
+  color: #fff;
+  background: #409eff;
+}
+
+.card-kind-pill.kind-image {
+  background: #67c23a;
+}
+
+.card-kind-pill.kind-live {
+  background: #e6a23c;
+}
+
+.card-play-btn {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 40px;
+  height: 40px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.52);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 0.14s;
+}
+
+.task-card:hover .card-play-btn {
+  opacity: 1;
+}
+
+.card-body {
+  padding: 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.card-title {
+  font-size: 12px;
+  color: #303133;
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  min-height: 2.7em;
+}
+
+.card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: #909399;
+}
+
+.card-sub {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.card-date {
+  flex: 0 0 auto;
 }
 </style>
 
@@ -685,5 +1365,54 @@ function onRowContextMenu(row: TaskRow) {
 .filter-group .el-checkbox {
   margin-right: 0;
   height: 26px;
+}
+
+.facet-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.facet-search {
+  width: 100%;
+}
+
+.facet-actions {
+  display: flex;
+  justify-content: space-between;
+  border-bottom: 1px solid #f0f2f5;
+  padding-bottom: 4px;
+}
+
+.facet-scroll {
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.facet-scroll .el-checkbox {
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.facet-scroll .el-checkbox__label {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.facet-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.facet-count {
+  color: #909399;
+  font-size: 11px;
+  flex: 0 0 auto;
 }
 </style>

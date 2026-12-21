@@ -2,6 +2,7 @@
 // 操作按钮行。下载中统一变红「停止下载」；下载期间禁止切换页面与点获取。
 
 const search = defineModel<string>('search', { default: '' })
+const viewMode = defineModel<'list' | 'grid'>('viewMode', { default: 'list' })
 
 const props = defineProps<{
   hasTasks: boolean
@@ -22,8 +23,6 @@ const emit = defineEmits<{
   download: []
   stop: []
 }>()
-
-const busy = () => props.downloading || props.fetching
 </script>
 
 <template>
@@ -45,9 +44,18 @@ const busy = () => props.downloading || props.fetching
 
     <div class="spacer" />
 
-    <el-button :disabled="!hasTasks || busy()" @click="emit('clear')">清空列表</el-button>
-    <el-button :disabled="!hasTasks || busy()" @click="emit('selectAll')">全选</el-button>
-    <el-button :disabled="!hasTasks || busy()" @click="emit('invert')">反选</el-button>
+    <el-radio-group v-model="viewMode" size="small" class="view-switch">
+      <el-radio-button value="list" title="列表视图">
+        <span class="view-opt">
+          <el-icon><List /></el-icon>
+        </span>
+      </el-radio-button>
+      <el-radio-button value="grid" title="大图标视图">
+        <span class="view-opt">
+          <el-icon><Grid /></el-icon>
+        </span>
+      </el-radio-button>
+    </el-radio-group>
 
     <el-button
       v-if="!downloading"
@@ -90,5 +98,15 @@ const busy = () => props.downloading || props.fetching
 
 .spacer {
   flex: 1;
+}
+
+.view-switch {
+  flex: 0 0 auto;
+}
+
+.view-opt {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 </style>

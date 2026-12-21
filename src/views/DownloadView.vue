@@ -15,6 +15,7 @@ import {
   onWindowFocused,
 } from '@/api/events'
 import {
+  activeAccount,
   anyDownloading,
   modeState,
   modes,
@@ -22,7 +23,7 @@ import {
   resetMode,
   settings,
 } from '@/stores/app'
-import type { FetchMode, LogEvent, TaskRow, UserEntry } from '@/types/models'
+import type { CollectFolder, FetchMode, LogEvent, TaskRow, UserEntry } from '@/types/models'
 import {
   MODE_ALLOW_SELF,
   MODE_HINT,
@@ -43,6 +44,25 @@ const route = useRoute()
 
 const selectedIds = ref<string[]>([])
 const searchQuery = ref('')
+const onlyUpdates = ref(false)
+const VIEW_MODE_KEY = 'dy.tasks.viewMode'
+const viewMode = ref<'list' | 'grid'>((() => {
+  try {
+    return localStorage.getItem(VIEW_MODE_KEY) === 'grid' ? 'grid' : 'list'
+  } catch {
+    return 'list'
+  }
+})())
+watch(viewMode, (v) => {
+  try {
+    localStorage.setItem(VIEW_MODE_KEY, v)
+  } catch {
+    /* ignore */
+  }
+})
+const collectFolders = ref<CollectFolder[]>([])
+const foldersLoading = ref(false)
+const selectedFolderId = ref('')
 const visibleCount = ref(0)
 const usersVisible = ref(false)
 const detailVisible = ref(false)
@@ -81,16 +101,57 @@ watch(downloading, (v) => {
   if (!v) stopping.value = false
 })
 
+async function loadCollectFolders(silent = false) {
+  if (!activeAccount.value) {
+    collectFolders.value = []
+    selectedFolderId.value = ''
+    return
+  }
+  foldersLoading.value = true
+  try {
+    const list = await api.listCollectFolders()
+    collectFolders.value = list
+    if (selectedFolderId.value && !list.some((f) => f.id === selectedFolderId.value)) {
+      selectedFolderId.value = ''
+    }
+    if (!silent) {
+      ElMessage.success(list.length ? `已刷新 ${list.length} 个收藏夹` : '当前账号没有自建收藏夹')
+    }
+  } catch (e) {
+    if (!silent) ElMessage.error((e as Error).message || '获取收藏夹列表失败')
+  } finally {
+    foldersLoading.value = false
+  }
+}
+
+// 切账号后重新拉收藏夹列表
+watch(
+  () => activeAccount.value?.id,
+  () => {
+    collectFolders.value = []
+    selectedFolderId.value = ''
+    if (mode.value === 'collect' && activeAccount.value) {
+      void loadCollectFolders(true)
+    }
+  },
+)
+
 // 换模式时重置选择、筛选与日志（各页面互不干扰）
 watch(
   mode,
-  () => {
+  (m) => {
     selectedIds.value = []
     searchQuery.value = ''
     detailVisible.value = false
     previewVisible.value = false
     contextRow.value = null
     logs.value = []
+    if (route.query.onlyUpdates === '1') {
+      onlyUpdates.value = true
+    }
+    if (m === 'collect' && activeAccount.value && !collectFolders.value.length) {
+      void loadCollectFolders(true)
+    }
   },
   { immediate: true },
 )
@@ -124,12 +185,14 @@ onMounted(async () => {
     }),
   )
 
-  // 每页到达：App.vue 已经把数据写进 store，这里只记日志
+  // 每页到达：App.vue 已经把数据写进 store，这里只记日志（按真实作品数计数）
   unlisteners.push(
     await onFetchPage((p) => {
       const m = p.mode as FetchMode
       if (m === mode.value) {
-        pushLog({ level: 'info', text: `第 ${p.page} 页：+${p.added} 个文件` })
+        const works = p.addedWorks ?? p.added
+        const suffix = works !== p.added ? `（${p.added} 个文件）` : ''
+        pushLog({ level: 'info', text: `第 ${p.page} 页：+${works} 个作品${suffix}` })
       }
     }),
   )
@@ -144,7 +207,9 @@ onMounted(async () => {
       if (err && !stopped) {
         ElMessage.error(err)
       } else if (typeof r.count === 'number' && !err) {
-        ElMessage.success(`${MODE_LABEL[m]}获取完成：${r.count} 个文件`)
+        const works = r.workCount ?? r.count
+        const suffix = works !== r.count ? `（${r.count} 个文件）` : ''
+        ElMessage.success(`${MODE_LABEL[m]}获取完成：获取到 ${works} 个作品${suffix}`)
         refreshUsers()
         if (settings.value?.autoSelectAfterFetch) {
           setTimeout(() => tableRef.value?.selectAll(), 60)
@@ -165,6 +230,9 @@ onMounted(async () => {
         ElMessage.warning(`完成：成功 ${d.ok}${reusePart}，跳过 ${d.skipped}，失败 ${d.failed}`)
       } else {
         ElMessage.success(`下载完成：成功 ${d.ok}${reusePart}，跳过 ${d.skipped}`)
+      }
+      if (!d.stopped && d.ok > 0 && settings.value?.openFolderOnDone) {
+        void api.openDownloadRoot().catch(() => {})
       }
     }),
   )
@@ -199,8 +267,16 @@ async function doFetch() {
   searchQuery.value = ''
   resetMode(mode.value)
   selectedIds.value = []
+  const pickedFolder =
+    mode.value === 'collect' && selectedFolderId.value
+      ? collectFolders.value.find((f) => f.id === selectedFolderId.value)
+      : undefined
   try {
-    await api.startFetch(u, mode.value)
+    await api.startFetch(u, mode.value, {
+      onlyUpdates: onlyUpdates.value && !pickedFolder,
+      collectsId: pickedFolder?.id ?? '',
+      collectsName: pickedFolder?.name ?? '',
+    })
     patchMode(mode.value, { fetching: true, url: u })
   } catch (e) {
     ElMessage.error((e as Error).message)
@@ -226,6 +302,27 @@ async function doDownload() {
         },
       })
       ElMessage.info('已开始下载，下载期间无法切换页面')
+    }
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  }
+}
+
+async function doRetryDownload(ids: string[]) {
+  if (!ids.length || downloading.value || fetching.value) return
+  try {
+    const res = await api.startDownload(mode.value, ids)
+    if (res.downloading) {
+      patchMode(mode.value, {
+        downloading: true,
+        lastDownload: null,
+        progress: {
+          mode: mode.value,
+          completed: 0,
+          total: ids.length,
+        },
+      })
+      ElMessage.info(`已开始重试 ${ids.length} 个作品`)
     }
   } catch (e) {
     ElMessage.error((e as Error).message)
@@ -391,11 +488,21 @@ const lastLog = computed(() => logs.value[logs.value.length - 1])
  * 若还没拿到（极短的请求），退回显示上次的结果昵称。
  */
 const userLabel = computed(() => summary.value.nickname || '')
+/** 按唯一 awemeId 计算真实作品数（图集多图算 1 个作品） */
+const totalWorkCount = computed(() => {
+  if (!tasks.value.length) return summary.value.workCount || summary.value.count || 0
+  const s = new Set<string>()
+  for (const r of tasks.value) s.add(r.awemeId || r.id)
+  return s.size
+})
 const countLabel = computed(() => {
-  const total = summary.value.count || tasks.value.length
+  const total = totalWorkCount.value
   if (!total) return ''
   if (tasks.value.length > 0 && visibleCount.value < tasks.value.length) {
-    return `筛选 ${visibleCount.value} / 共 ${total} 个作品`
+    return `筛选 ${visibleCount.value} 个文件 / 共 ${total} 个作品`
+  }
+  if (tasks.value.length > total) {
+    return `共 ${total} 个作品（${tasks.value.length} 个文件）`
   }
   return `共 ${total} 个作品`
 })
@@ -405,16 +512,22 @@ const countLabel = computed(() => {
   <div class="download-view">
     <UrlBar
       v-model:url="url"
+      v-model:only-updates="onlyUpdates"
+      v-model:folder-id="selectedFolderId"
       :mode="mode"
       :fetching="fetching"
       :locked="locked"
+      :folders="collectFolders"
+      :folders-loading="foldersLoading"
       @fetch="doFetch"
       @stop="doStopFetch"
       @open-users="openUsers"
+      @refresh-folders="loadCollectFolders(false)"
     />
 
     <ActionBar
       v-model:search="searchQuery"
+      v-model:view-mode="viewMode"
       :has-tasks="hasTasks"
       :downloading="downloading"
       :stopping="stopping"
@@ -433,6 +546,8 @@ const countLabel = computed(() => {
     <TaskTable
       ref="tableRef"
       :rows="tasks"
+      :mode="mode"
+      :view-mode="viewMode"
       :search="searchQuery"
       :disabled="downloading"
       @update:selected="(ids) => (selectedIds = ids)"
@@ -445,7 +560,7 @@ const countLabel = computed(() => {
     <div class="status-strip" @click="logVisible = true">
       <template v-if="fetching">
         <el-icon class="is-loading"><Loading /></el-icon>
-        <span>正在获取{{ MODE_LABEL[mode] }}… 已获取 {{ tasks.length }} 个</span>
+        <span>正在获取{{ MODE_LABEL[mode] }}… 已获取 {{ totalWorkCount }} 个作品</span>
       </template>
       <template v-else>
         <el-icon><Document /></el-icon>
@@ -465,7 +580,12 @@ const countLabel = computed(() => {
 
     <ProgressBar :state="st" @open-detail="detailVisible = true" />
 
-    <DownloadDrawer v-model:visible="detailVisible" :state="st" />
+    <DownloadDrawer
+      v-model:visible="detailVisible"
+      :state="st"
+      :downloading="downloading"
+      @retry="doRetryDownload"
+    />
 
     <PreviewDialog
       v-model:visible="previewVisible"

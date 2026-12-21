@@ -61,6 +61,9 @@ fn task(desc: &str, url: String, owner_nick: &str, owner_uid: &str, owner_sec: &
         url,
         play_url: String::new(),
         preview_url: String::new(),
+        cover_url: String::new(),
+        live_photo_url: String::new(),
+        folders: Vec::new(),
         ext: ".mp4".into(),
         is_image: false,
         url_hash: format!("h-{desc}"),
@@ -85,6 +88,7 @@ fn ctx(root: std::path::PathBuf) -> DownloadCtx {
         use_mix_folder: false,
         root,
         folder_suffix: String::new(),
+        live_photo_mode: "mp4".into(),
     }
 }
 

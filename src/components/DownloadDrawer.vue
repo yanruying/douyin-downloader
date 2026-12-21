@@ -7,8 +7,10 @@
 //   又能随时回溯已完成和失败明细。
 
 import { computed, ref, watch } from 'vue'
+import { ElMessage } from 'element-plus'
 import type { DownloadItemProgress, ModeState } from '@/types/models'
 import { KIND_LABEL } from '@/types/models'
+import { api } from '@/api/ipc'
 import { speedText } from '@/stores/app'
 import {
   countDownloadItems,
@@ -23,20 +25,65 @@ const visible = defineModel<boolean>('visible', { default: false })
 
 const props = defineProps<{
   state: ModeState
+  downloading?: boolean
+}>()
+
+const emit = defineEmits<{
+  retry: [ids: string[]]
 }>()
 
 const activeTab = ref<DrawerFilter>('all')
+const search = ref('')
 const RENDER_STEP = 150
 const renderLimit = ref(RENDER_STEP)
 
 const items = computed(() => props.state.downloadItems ?? [])
 const counts = computed(() => countDownloadItems(items.value))
-const filteredItems = computed(() => filterDownloadItems(items.value, activeTab.value))
+const failedIds = computed(() => items.value.filter((i) => i.status === 'failed').map((i) => i.id))
+const filteredItems = computed(() => {
+  const base = filterDownloadItems(items.value, activeTab.value)
+  const q = search.value.trim().toLowerCase()
+  if (!q) return base
+  return base.filter(
+    (it) =>
+      it.desc.toLowerCase().includes(q) ||
+      (it.error || '').toLowerCase().includes(q),
+  )
+})
 const renderedItems = computed(() => filteredItems.value.slice(0, renderLimit.value))
 
-watch([visible, activeTab], () => {
+watch([visible, activeTab, search], () => {
   renderLimit.value = RENDER_STEP
 })
+
+function revealItem(it: DownloadItemProgress) {
+  if (!it.savePath) return
+  void api.revealPath(it.savePath).catch((e) => ElMessage.error((e as Error).message))
+}
+
+function openItem(it: DownloadItemProgress) {
+  if (!it.savePath) return
+  void api.openPath(it.savePath).catch((e) => ElMessage.error((e as Error).message))
+}
+
+async function copyText(text: string, label: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    ElMessage.success(`已复制${label}`)
+  } catch {
+    ElMessage.warning('复制失败')
+  }
+}
+
+function retryOne(it: DownloadItemProgress) {
+  if (props.downloading) return
+  emit('retry', [it.id])
+}
+
+function retryAllFailed() {
+  if (props.downloading || !failedIds.value.length) return
+  emit('retry', failedIds.value)
+}
 
 function onScroll(e: Event) {
   const el = e.target as HTMLElement | null
@@ -97,14 +144,32 @@ function fillClass(it: DownloadItemProgress): string {
           </el-tag>
         </div>
 
-        <el-radio-group v-model="activeTab" size="small">
-          <el-radio-button value="all">全部 ({{ counts.total }})</el-radio-button>
-          <el-radio-button value="active">进行中 ({{ counts.active }})</el-radio-button>
-          <el-radio-button value="done">已完成 ({{ counts.done }})</el-radio-button>
-          <el-radio-button value="failed">
-            <span :class="{ 'has-fail': counts.failed > 0 }">失败 ({{ counts.failed }})</span>
-          </el-radio-button>
-        </el-radio-group>
+        <div class="header-right">
+          <el-input
+            v-model="search"
+            size="small"
+            placeholder="搜索标题 / 错误"
+            clearable
+            class="drawer-search"
+          />
+          <el-button
+            v-if="failedIds.length && !downloading"
+            type="danger"
+            plain
+            size="small"
+            @click="retryAllFailed"
+          >
+            重试全部失败 ({{ failedIds.length }})
+          </el-button>
+          <el-radio-group v-model="activeTab" size="small">
+            <el-radio-button value="all">全部 ({{ counts.total }})</el-radio-button>
+            <el-radio-button value="active">进行中 ({{ counts.active }})</el-radio-button>
+            <el-radio-button value="done">已完成 ({{ counts.done }})</el-radio-button>
+            <el-radio-button value="failed">
+              <span :class="{ 'has-fail': counts.failed > 0 }">失败 ({{ counts.failed }})</span>
+            </el-radio-button>
+          </el-radio-group>
+        </div>
       </div>
     </template>
 
@@ -115,40 +180,30 @@ function fillClass(it: DownloadItemProgress): string {
         class="item-row"
         :class="{ 'is-muted': isDoneStatus(it.status) || it.status === 'stopped' }"
       >
-        <div class="item-top">
-          <el-icon v-if="it.status === 'downloading'" class="st-icon is-loading is-primary">
-            <Loading />
-          </el-icon>
-          <el-icon v-else-if="it.status === 'done' || it.status === 'reused'" class="st-icon is-success">
-            <CircleCheck />
-          </el-icon>
-          <el-icon v-else-if="it.status === 'skipped'" class="st-icon is-muted-icon">
-            <Check />
-          </el-icon>
-          <el-icon v-else-if="it.status === 'failed'" class="st-icon is-danger">
-            <CircleClose />
-          </el-icon>
-          <el-icon v-else-if="it.status === 'stopped'" class="st-icon is-warn">
-            <VideoPause />
-          </el-icon>
-          <el-icon v-else class="st-icon is-muted-icon">
-            <Clock />
-          </el-icon>
+        <el-icon v-if="it.status === 'downloading'" class="st-icon is-loading is-primary">
+          <Loading />
+        </el-icon>
+        <el-icon v-else-if="it.status === 'done' || it.status === 'reused'" class="st-icon is-success">
+          <CircleCheck />
+        </el-icon>
+        <el-icon v-else-if="it.status === 'skipped'" class="st-icon is-muted-icon">
+          <Check />
+        </el-icon>
+        <el-icon v-else-if="it.status === 'failed'" class="st-icon is-danger">
+          <CircleClose />
+        </el-icon>
+        <el-icon v-else-if="it.status === 'stopped'" class="st-icon is-warn">
+          <VideoPause />
+        </el-icon>
+        <el-icon v-else class="st-icon is-muted-icon">
+          <Clock />
+        </el-icon>
 
-          <span class="item-desc" :title="it.desc">{{ it.desc }}</span>
+        <span class="item-desc" :title="it.desc">{{ it.desc }}</span>
 
-          <el-tag size="small" effect="plain" type="info" class="kind-pill">
-            {{ KIND_LABEL[it.kind] || it.kind }}
-          </el-tag>
-
-          <span
-            class="item-meta mono"
-            :class="{ 'is-error': it.status === 'failed' }"
-            :title="it.status === 'failed' ? it.error : ''"
-          >
-            {{ statusText(it) }}
-          </span>
-        </div>
+        <el-tag size="small" effect="plain" type="info" class="kind-pill">
+          {{ KIND_LABEL[it.kind] || it.kind }}
+        </el-tag>
 
         <div class="mini-track">
           <div
@@ -159,6 +214,44 @@ function fillClass(it: DownloadItemProgress): string {
             ]"
             :style="{ width: `${itemPercent(it)}%` }"
           />
+        </div>
+
+        <span
+          class="item-meta mono"
+          :class="{ 'is-error': it.status === 'failed' }"
+          :title="it.status === 'failed' ? it.error : ''"
+        >
+          {{ statusText(it) }}
+        </span>
+
+        <div class="item-actions">
+          <template v-if="isDoneStatus(it.status) && it.savePath">
+            <el-button link type="primary" size="small" @click="openItem(it)">打开</el-button>
+            <el-button link type="info" size="small" @click="revealItem(it)">定位</el-button>
+          </template>
+          <template v-else-if="it.status === 'failed'">
+            <el-button link type="danger" size="small" :disabled="downloading" @click="retryOne(it)">
+              重试
+            </el-button>
+            <el-button
+              v-if="it.error"
+              link
+              type="info"
+              size="small"
+              @click="copyText(it.error, '失败原因')"
+            >
+              复制原因
+            </el-button>
+          </template>
+          <el-button
+            v-else
+            link
+            type="info"
+            size="small"
+            @click="copyText(it.desc, '标题')"
+          >
+            复制标题
+          </el-button>
         </div>
       </div>
 
@@ -212,24 +305,32 @@ function fillClass(it: DownloadItemProgress): string {
   padding-right: 4px;
 }
 
-.item-row {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px 10px;
-  border-bottom: 1px solid #f0f2f5;
-  transition: opacity 0.15s ease;
-}
-
-.item-row.is-muted {
-  opacity: 0.72;
-}
-
-.item-top {
+.header-right {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-width: 0;
+  flex: 0 0 auto;
+}
+
+.drawer-search {
+  width: 150px;
+}
+
+.item-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid #f0f2f5;
+  transition: opacity 0.15s ease, background 0.12s ease;
+}
+
+.item-row:hover {
+  background: #fafafa;
+}
+
+.item-row.is-muted {
+  opacity: 0.78;
 }
 
 .st-icon {
@@ -272,9 +373,8 @@ function fillClass(it: DownloadItemProgress): string {
 }
 
 .item-meta {
-  flex: 0 0 auto;
-  max-width: 280px;
-  font-size: 12px;
+  flex: 0 0 156px;
+  font-size: 11.5px;
   color: #606266;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -286,10 +386,19 @@ function fillClass(it: DownloadItemProgress): string {
   color: #f56c6c;
 }
 
+.item-actions {
+  flex: 0 0 100px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
 .mini-track {
   position: relative;
-  height: 4px;
-  border-radius: 2px;
+  flex: 0 0 148px;
+  height: 6px;
+  border-radius: 3px;
   background: #ebeef5;
   overflow: hidden;
 }

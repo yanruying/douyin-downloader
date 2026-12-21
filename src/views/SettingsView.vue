@@ -5,26 +5,47 @@
 // 每栏内部按小节分组，改动后底部浮出保存条。
 
 import { onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { open } from '@tauri-apps/plugin-dialog'
 import { api } from '@/api/ipc'
-import { settings } from '@/stores/app'
-import type { Settings } from '@/types/models'
+import { appDir, downloadBase, settings } from '@/stores/app'
+import { formatBytes } from '@/utils/downloadQueue'
+import type { Settings, StorageStats } from '@/types/models'
 
-const form = ref<Settings | null>(null)
+const form = ref<Settings | null>(settings.value ? { ...settings.value } : null)
 const saving = ref(false)
-const appDir = ref('')
-const downloadBase = ref('')
 const dirty = ref(false)
+const storageStats = ref<StorageStats | null>(null)
+
+async function loadStorageStats() {
+  storageStats.value = await api.getStorageStats().catch(() => null)
+}
+
+async function onClearCheckpoints() {
+  try {
+    await ElMessageBox.confirm(
+      '确定清理全部增量抓取断点吗？清理后下次勾选「仅获取更新」时会重新全量建立断点。',
+      '清理断点',
+      { type: 'warning' },
+    )
+    const n = await api.clearCheckpoints()
+    await loadStorageStats()
+    ElMessage.success(`已清理 ${n} 条断点记录`)
+  } catch {
+    /* 取消 */
+  }
+}
 
 onMounted(async () => {
-  const init = await api.initApp().catch(() => null)
-  if (init) {
-    form.value = init.settings
-    settings.value = init.settings
-    appDir.value = init.appDir
-    downloadBase.value = init.downloadBase
+  const s = await api.getSettings().catch(() => null)
+  if (s) {
+    settings.value = s
+    if (!dirty.value) form.value = { ...s }
   }
+  if (!downloadBase.value) {
+    downloadBase.value = await api.downloadBase().catch(() => '')
+  }
+  void loadStorageStats()
 })
 
 function touch() {
@@ -44,7 +65,7 @@ async function save() {
   saving.value = true
   try {
     await api.saveSettings(form.value)
-    settings.value = form.value
+    settings.value = { ...form.value }
     dirty.value = false
     ElMessage.success('设置已保存')
   } catch (e) {
@@ -60,10 +81,13 @@ async function openDir(p: string) {
 
 
 
-/// 撤销：重新拉后端已保存的设置，丢弃本地修改
+/// 撤销：重新拉后端已保存的设置（纯本地，不触发网络校验），丢弃本地修改
 async function revert() {
-  const init = await api.initApp().catch(() => null)
-  if (init) form.value = init.settings
+  const s = await api.getSettings().catch(() => null)
+  if (s) {
+    settings.value = s
+    form.value = { ...s }
+  }
   dirty.value = false
 }
 
@@ -142,6 +166,18 @@ async function resetPath() {
               <el-switch v-model="form.includeDateInFilename" @change="touch" />
             </div>
 
+            <div class="field mt">
+              <label>实况图保存方式</label>
+              <el-radio-group v-model="form.livePhotoMode" size="small" @change="touch">
+                <el-radio-button value="mp4">仅 MP4</el-radio-button>
+                <el-radio-button value="motion_photo">动态照片 (.jpg)</el-radio-button>
+                <el-radio-button value="both">JPG + MP4 双文件</el-radio-button>
+              </el-radio-group>
+              <p class="tip">
+                「动态照片」适配 Google 相册 / 小米 / OPPO / 三星 / 微信（vivo 与 iOS 原生相册可能仅显示静态图）；选「JPG + MP4 双文件」可保留原图与原视频，零封装风险，方便用醒图/美图/剪映二创或发视频。
+              </p>
+            </div>
+
             <p class="tip note-tip">改动后再次下载会移动/改名已有文件，不重新下载。</p>
           </el-card>
 
@@ -171,6 +207,32 @@ async function resetPath() {
                 <p class="tip">关闭时直接隐藏到托盘，托盘图标可唤回</p>
               </div>
               <el-switch v-model="form.closeToTray" @change="touch" />
+            </div>
+
+            <div class="switch-row">
+              <div>
+                <div class="sw-title">下载完成后自动打开目录</div>
+                <p class="tip">适合批量下载完成后的快速查看</p>
+              </div>
+              <el-switch v-model="form.openFolderOnDone" @change="touch" />
+            </div>
+
+            <div class="field mt">
+              <label>默认启动页</label>
+              <el-select v-model="form.defaultStartPage" size="small" style="width: 100%" @change="touch">
+                <el-option label="主页作品" value="post" />
+                <el-option label="收藏作品" value="collect" />
+                <el-option label="点赞作品" value="favorite" />
+                <el-option label="已下载" value="downloaded" />
+              </el-select>
+            </div>
+
+            <div class="field" style="margin-bottom: 4px">
+              <label>抓取风控节奏</label>
+              <el-radio-group v-model="form.fetchPace" size="small" @change="touch">
+                <el-radio-button value="normal">默认</el-radio-button>
+                <el-radio-button value="safe">保守（大列表防限流）</el-radio-button>
+              </el-radio-group>
             </div>
           </el-card>
 
@@ -207,6 +269,33 @@ async function resetPath() {
               <span class="path-label">下载目录</span>
               <span class="mono selectable ellipsis">{{ form.path || downloadBase }}</span>
               <el-button text type="primary" @click="api.openDownloadRoot()">打开</el-button>
+            </div>
+            <div v-if="storageStats" class="db-stats">
+              <div class="path-row">
+                <span class="path-label">数据库</span>
+                <span class="mono selectable ellipsis">{{ storageStats.dbPath }}</span>
+                <span class="mono db-size">{{ formatBytes(storageStats.dbBytes) }}</span>
+              </div>
+              <div class="db-meta">
+                <span class="tip" style="margin: 0; display: inline-flex; align-items: center; gap: 4px">
+                  历史用户 <b>{{ storageStats.historyCount }}</b> 个 · 已记录更新位置 <b>{{ storageStats.checkpointCount }}</b> 个账号
+                  <el-tooltip
+                    content="每次抓完某个用户会自动记下上次抓到哪儿；下次勾选「仅获取更新」时对照它提前停止，避免重翻全部作品。清理只删书签，不影响已下载文件和历史用户。"
+                    placement="top"
+                  >
+                    <el-icon style="cursor: help; color: #909399"><QuestionFilled /></el-icon>
+                  </el-tooltip>
+                </span>
+                <el-button
+                  text
+                  type="danger"
+                  size="small"
+                  :disabled="!storageStats.checkpointCount"
+                  @click="onClearCheckpoints"
+                >
+                  清理更新记录
+                </el-button>
+              </div>
             </div>
           </el-card>
         </section>
@@ -384,6 +473,25 @@ async function resetPath() {
   white-space: nowrap;
   font-size: 11px;
   color: #606266;
+}
+
+.db-stats {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px dashed #ebeef5;
+}
+
+.db-size {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: #909399;
+}
+
+.db-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .save-bar {

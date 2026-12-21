@@ -90,6 +90,18 @@ export function appendTasks(m: FetchMode, rows: TaskRow[]) {
   }
 }
 
+/** 批量回填「全部收藏」模式下每个作品所属的收藏夹名称 */
+export function applyCollectFolders(m: FetchMode, map: Record<string, string[]>) {
+  const cur = modes.value[m]
+  if (!cur || !cur.tasks.length) return
+  for (const t of cur.tasks) {
+    const fs = map[t.awemeId]
+    if (fs && fs.length) {
+      t.folders = fs.slice()
+    }
+  }
+}
+
 // ---------- 全局（跨页面共享） ----------
 export const globalSpeed = ref(0)
 export const cookieStatus = ref<CookieStatus>('empty')
@@ -100,6 +112,8 @@ export const profile = ref<ProfileInfo>({
   secUid: '',
 })
 export const settings = ref<Settings | null>(null)
+export const appDir = ref('')
+export const downloadBase = ref('')
 
 /**
  * 已登录账号列表（后端是唯一权威）。

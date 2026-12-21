@@ -1,6 +1,6 @@
 [package]
 name = "douyin-downloader"
-version = "4.1.10"
+version = "4.1.12"
 description = "抖音作品批量下载工具 — 支持主页、点赞、收藏与单作品"
 authors = ["YanRuYing"]
 license = "MIT"
@@ -42,6 +42,7 @@ percent-encoding = "2"
 rust_xlsxwriter = "0.101"
 thiserror = "2"
 png = "0.18"
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

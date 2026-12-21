@@ -7,11 +7,13 @@
 //   已启用 closeToTray 时跳过询问，直接隐藏。
 
 import { onMounted, onUnmounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '@/api/ipc'
 import {
   onAccounts,
   onCloseRequest,
+  onCollectFolders,
   onCookieStatus,
   onDownloadDone,
   onDownloadItems,
@@ -27,11 +29,14 @@ import {
   accounts,
   activeAccount,
   anyDownloading,
+  appDir,
   appendTasks,
   applyAccounts,
+  applyCollectFolders,
   applyDownloadItems,
   applyRuntime,
   cookieStatus,
+  downloadBase,
   globalSpeed,
   modes,
   patchMode,
@@ -44,6 +49,7 @@ import SideBar from '@/components/SideBar.vue'
 import CookieDialog from '@/components/CookieDialog.vue'
 import CloseDialog from '@/components/CloseDialog.vue'
 
+const router = useRouter()
 const loginVisible = ref(false)
 const unlisteners: Array<() => void> = []
 /** 正在退出：忽略后续关闭事件 */
@@ -63,6 +69,16 @@ function onGlobalContextMenu(e: MouseEvent) {
   if (blockContextMenu(e.target as HTMLElement | null)) e.preventDefault()
 }
 
+async function refreshCookiesInBackground() {
+  if (!accounts.value.length) return
+  const s = await api.checkCookie().catch(() => null)
+  if (!s) return
+  cookieStatus.value = s.status
+  profile.value = s.profile
+  applyAccounts(s.accounts)
+  if (s.status === 'expired') ElMessage.warning('Cookie 已过期，请重新登录')
+}
+
 async function boot() {
   const init = await api.initApp().catch((e) => {
     ElMessage.error(`初始化失败：${(e as Error).message}`)
@@ -70,18 +86,27 @@ async function boot() {
   })
   if (!init) return
   settings.value = init.settings
+  appDir.value = init.appDir
+  downloadBase.value = init.downloadBase
   cookieStatus.value = init.cookieStatus
   profile.value = init.profile
   applyRuntime(init.modes)
   applyAccounts(init.accounts)
   if (init.legacyImported) ElMessage.success('已从旧版配置导入')
-  if (init.cookieStatus === 'expired') ElMessage.warning('Cookie 已过期，请重新登录')
+  const startPage = init.settings.defaultStartPage
+  if (startPage && startPage !== 'post' && router.currentRoute.value.path === '/' && !router.currentRoute.value.query.mode) {
+    if (startPage === 'downloaded') void router.replace('/downloaded')
+    else void router.replace({ path: '/', query: { mode: startPage } })
+  }
+  // 本地快照已秒开渲染；联网校验 Cookie 与刷新头像放到后台异步执行，绝不阻塞界面或关闭窗口
+  void refreshCookiesInBackground()
 }
 
 onMounted(async () => {
   window.addEventListener('contextmenu', onGlobalContextMenu)
-  await boot()
 
+  // 最优先注册关闭与全局事件监听：即使开 VPN / 网络极慢，点击关闭按钮也能立刻响应
+  unlisteners.push(await onCloseRequest(handleCloseRequest))
   unlisteners.push(await onSpeed((s) => (globalSpeed.value = s.bytesPerSec)))
   unlisteners.push(await onCookieStatus((s: CookieStatus) => (cookieStatus.value = s)))
   unlisteners.push(await onProfile((p: ProfileInfo) => (profile.value = p)))
@@ -89,6 +114,9 @@ onMounted(async () => {
 
   // 这些事件全局都要更新 store，页面组件只负责展示自己那一份
   unlisteners.push(await onFetchPage((p) => appendTasks(p.mode as FetchMode, p.tasks)))
+  unlisteners.push(
+    await onCollectFolders((e) => applyCollectFolders(e.mode as FetchMode, e.map)),
+  )
   unlisteners.push(
     await onFetchDone((r) => {
       const m = (r.mode ?? 'post') as FetchMode
@@ -117,19 +145,13 @@ onMounted(async () => {
     }),
   )
 
-  unlisteners.push(await onCloseRequest(handleCloseRequest))
+  await boot()
 
   // 定时复查 Cookie：过期时头像自动变回登录按钮。
   // 按账号数量判断而不是 settings.cookie —— 多账号时当前那条失效
   // 不代表其它账号也失效，仍需整体复查一遍。
-  const timer = window.setInterval(async () => {
-    if (!accounts.value.length) return
-    const s = await api.checkCookie().catch(() => null)
-    if (s) {
-      cookieStatus.value = s.status
-      profile.value = s.profile
-      applyAccounts(s.accounts)
-    }
+  const timer = window.setInterval(() => {
+    void refreshCookiesInBackground()
   }, 10 * 60 * 1000)
   onUnmounted(() => window.clearInterval(timer))
 })
@@ -158,19 +180,19 @@ async function handleCloseRequest(req: CloseRequest) {
   closeVisible.value = true
 }
 
-/** 对话框确认：busy 时先结束任务；非 busy 时按勾选决定隐藏还是退出 */
-async function onCloseConfirm(minimizeToTray: boolean) {
-  if (closeBusy.value) {
-    await doQuit()
-    return
-  }
-  if (minimizeToTray) {
-    await persistCloseToTray(true)
+/** 关闭对话框动作：仅在勾选「记住我的选择」时才修改 closeToTray 设置 */
+async function onCloseAction(kind: 'tray' | 'quit', remember: boolean) {
+  if (kind === 'tray') {
+    if (remember) await persistCloseToTray(true)
     await hideToTray()
-    ElMessage.success('已最小化到任务栏，点击托盘图标可恢复')
+    ElMessage.success(
+      closeBusy.value
+        ? '已最小化到系统托盘，任务继续运行，点击托盘图标可恢复'
+        : '已最小化到系统托盘，点击托盘图标可恢复',
+    )
     return
   }
-  await persistCloseToTray(false)
+  if (remember) await persistCloseToTray(false)
   await doQuit()
 }
 
@@ -300,7 +322,7 @@ async function doLogout() {
       v-model="closeVisible"
       :busy="closeBusy"
       :downloading="closeDownloading"
-      @confirm="onCloseConfirm"
+      @action="onCloseAction"
     />
   </div>
 </template>

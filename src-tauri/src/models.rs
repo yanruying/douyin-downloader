@@ -30,6 +30,15 @@ pub struct TaskRow {
     /// 实际下载仍走 `url` 的最高码率）。
     #[serde(default)]
     pub preview_url: String,
+    /// 大图标视图用的轻量静态封面图地址（来自接口 `video.cover` 或图集首图）。
+    #[serde(default)]
+    pub cover_url: String,
+    /// 实况图的静态封面图 URL（用于合成 Android 通用 Motion Photo 动态图）。
+    #[serde(default)]
+    pub live_photo_url: String,
+    /// 收藏模式下的所属收藏夹名称列表（一条作品可同时属于多个收藏夹）。
+    #[serde(default)]
+    pub folders: Vec<String>,
     pub ext: String,
     pub is_image: bool,
     pub url_hash: String,
@@ -95,6 +104,15 @@ impl FetchMode {
             _ => "",
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectFolder {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub total: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,6 +250,30 @@ pub struct Settings {
     pub sec_uid: String,
     /// 关闭窗口时最小化到托盘（勾选后不再弹确认框）
     pub close_to_tray: bool,
+    /// 实况图保存方式："mp4"（默认，仅保存视频） | "motion_photo"（合成为通用动态图 JPG） | "both"（同时保存 JPG + MP4）
+    #[serde(default = "default_live_photo_mode")]
+    pub live_photo_mode: String,
+    /// 默认启动页："post" | "favorite" | "collect" | "downloaded"
+    #[serde(default = "default_start_page")]
+    pub default_start_page: String,
+    /// 抓取节奏："normal"（默认） | "safe"（保守，适当拉大翻页间隔降低风控）
+    #[serde(default = "default_fetch_pace")]
+    pub fetch_pace: String,
+    /// 下载完成后自动打开保存目录
+    #[serde(default)]
+    pub open_folder_on_done: bool,
+}
+
+fn default_live_photo_mode() -> String {
+    "mp4".to_string()
+}
+
+fn default_start_page() -> String {
+    "post".to_string()
+}
+
+fn default_fetch_pace() -> String {
+    "normal".to_string()
 }
 
 impl Default for Settings {
@@ -253,6 +295,10 @@ impl Default for Settings {
             avatar_url: String::new(),
             sec_uid: String::new(),
             close_to_tray: false,
+            live_photo_mode: default_live_photo_mode(),
+            default_start_page: default_start_page(),
+            fetch_pace: default_fetch_pace(),
+            open_folder_on_done: false,
         }
     }
 }
@@ -268,6 +314,9 @@ pub struct FetchSummary {
     #[serde(default)]
     pub sec_uid: String,
     pub count: usize,
+    /// 真实作品数（按唯一 `aweme_id` 去重，区别于文件行数 `count`）
+    #[serde(default)]
+    pub work_count: usize,
     pub mode: String,
 }
 
@@ -279,6 +328,9 @@ pub struct FetchPageEvent {
     pub mode: String,
     pub page: u32,
     pub added: u32,
+    /// 本页新增作品数（按唯一 `aweme_id` 去重，区别于展开后的图片/视频文件数 `added`）
+    #[serde(default)]
+    pub added_works: u32,
     /// 累计已解析条数
     pub total: u32,
     pub tasks: Vec<TaskRow>,
@@ -335,6 +387,9 @@ pub struct DownloadItemProgress {
     pub total: u64,
     #[serde(default)]
     pub error: String,
+    /// 已落盘（或已跳过/复用）的本地文件路径，供进度抽屉一键定位/预览
+    #[serde(default)]
+    pub save_path: String,
 }
 
 /// 单作品下载进度批量推送事件（按 200ms 节流合并，避免高频 IPC）。

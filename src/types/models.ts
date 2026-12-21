@@ -22,10 +22,27 @@ export interface TaskRow {
   playUrl: string
   /** 软件内弹窗预览优先使用的地址（优先 H.264，防止无 HEVC 扩展时黑屏） */
   previewUrl?: string
+  /** 大图标视图用的轻量静态封面图地址 */
+  coverUrl?: string
+  /** 实况图对应的静态封面图地址（合成 Motion Photo JPG 用） */
+  livePhotoUrl?: string
+  /** 收藏模式下的所属收藏夹名称列表 */
+  folders?: string[]
   ext: string
   isImage: boolean
   urlHash: string
   dataSize?: number
+}
+
+export interface CollectFolder {
+  id: string
+  name: string
+  total: number
+}
+
+export interface CollectFoldersEvent {
+  mode: string
+  map: Record<string, string[]>
 }
 
 /**
@@ -70,6 +87,28 @@ export interface Settings {
   avatarUrl: string
   secUid: string
   closeToTray: boolean
+  livePhotoMode?: 'mp4' | 'motion_photo' | 'both' | string
+  defaultStartPage?: 'post' | 'favorite' | 'collect' | 'downloaded' | string
+  fetchPace?: 'normal' | 'safe' | string
+  openFolderOnDone?: boolean
+}
+
+export interface StorageStats {
+  dbPath: string
+  dbBytes: number
+  historyCount: number
+  checkpointCount: number
+}
+
+export interface RefreshAvatarsResult {
+  avatars: Record<string, string>
+  updated: number
+  failed: number
+}
+
+export interface FollowingProgressEvent {
+  loaded: number
+  total: number
 }
 
 /**
@@ -99,6 +138,8 @@ export interface FetchSummary {
   /** 作品所属账号的 sec_user_id（用于目录身份标记） */
   secUid: string
   count: number
+  /** 真实作品数（按唯一 awemeId 去重） */
+  workCount?: number
   mode: string
 }
 
@@ -116,6 +157,8 @@ export interface FetchPageEvent {
   mode: string
   page: number
   added: number
+  /** 本页新增作品数（按唯一 awemeId 去重） */
+  addedWorks?: number
   total: number
   tasks: TaskRow[]
 }
@@ -153,6 +196,7 @@ export interface DownloadItemProgress {
   downloaded: number
   total: number
   error: string
+  savePath?: string
 }
 
 export interface DownloadItemsEvent {
@@ -182,6 +226,8 @@ export interface DownloadedAuthor {
   bytes: number
   path: string
   latestMs: number
+  secUid?: string
+  avatarUrl?: string
 }
 
 export interface DownloadedFile {

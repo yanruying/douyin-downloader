@@ -23,6 +23,12 @@ pub struct DownloadedAuthor {
     pub bytes: u64,
     pub path: String,
     pub latest_ms: u64,
+    /// 从 `.sec_uid_<id>` 身份标记读取到的 sec_uid（用于匹配头像缓存）
+    #[serde(default)]
+    pub sec_uid: String,
+    /// 缓存的用户头像 URL（由命令层从 SQLite / 账号列表填充）
+    #[serde(default)]
+    pub avatar_url: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -59,13 +65,45 @@ pub struct DownloadedLibrary {
     pub files: Vec<DownloadedFile>,
 }
 
+fn read_dir_sec_uid(dir: &Path) -> String {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return String::new();
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if let Some(id) = s.strip_prefix(".sec_uid_") {
+            if !id.is_empty() {
+                return id.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// 去掉 `-<抖音号>` 后缀，只保留用户名展示（保留昵称自身中含有的 `-`）。
+fn strip_unique_id_suffix(base: &str) -> String {
+    if let Some((left, right)) = base.rsplit_once('-') {
+        let r = right.trim();
+        let l = left.trim();
+        let looks_like_id = !r.is_empty()
+            && r.len() >= 3
+            && r.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+        if !l.is_empty() && looks_like_id {
+            return l.to_string();
+        }
+    }
+    base.to_string()
+}
+
 fn author_category(folder_name: &str) -> (&'static str, String) {
     if let Some(base) = folder_name.strip_suffix("-like") {
-        ("like", base.to_string())
+        ("like", strip_unique_id_suffix(base))
     } else if let Some(base) = folder_name.strip_suffix("-collect") {
-        ("collect", base.to_string())
+        ("collect", strip_unique_id_suffix(base))
     } else {
-        ("post", folder_name.to_string())
+        ("post", strip_unique_id_suffix(folder_name))
     }
 }
 
@@ -240,6 +278,8 @@ pub fn scan_library(root: &Path) -> DownloadedLibrary {
                         bytes: 0,
                         path: author_path.to_string_lossy().to_string(),
                         latest_ms: 0,
+                        sec_uid: read_dir_sec_uid(&author_path),
+                        avatar_url: String::new(),
                     });
                 stat.count += 1;
                 stat.bytes = stat.bytes.saturating_add(size);
@@ -276,7 +316,18 @@ pub fn scan_library(root: &Path) -> DownloadedLibrary {
     files.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then_with(|| a.file_name.cmp(&b.file_name)));
 
     let mut authors: Vec<DownloadedAuthor> = authors_map.into_values().collect();
-    authors.sort_by(|a, b| b.latest_ms.cmp(&a.latest_ms).then_with(|| b.count.cmp(&a.count)));
+    // 收藏与点赞始终置顶（收藏 → 点赞 → 普通用户），各自组内按最近下载倒序
+    let category_rank = |c: &str| match c {
+        "collect" => 0u8,
+        "like" => 1u8,
+        _ => 2u8,
+    };
+    authors.sort_by(|a, b| {
+        category_rank(&a.category)
+            .cmp(&category_rank(&b.category))
+            .then_with(|| b.latest_ms.cmp(&a.latest_ms))
+            .then_with(|| b.count.cmp(&a.count))
+    });
 
     DownloadedLibrary {
         root: root_str,
@@ -391,7 +442,7 @@ mod tests {
 
         let liked = lib.files.iter().find(|f| f.title == "点赞视频").unwrap();
         assert_eq!(liked.category, "like");
-        assert_eq!(liked.author_display, "李四-2002");
+        assert_eq!(liked.author_display, "李四");
 
         let _ = std::fs::remove_dir_all(&root);
     }

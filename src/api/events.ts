@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type {
   AccountView,
   CloseRequest,
+  CollectFoldersEvent,
   FetchingProfile,
   CookieStatus,
   DownloadItemsEvent,
@@ -11,6 +12,7 @@ import type {
   FetchPageEvent,
   FetchSummary,
   FollowingGroup,
+  FollowingProgressEvent,
   LogEvent,
   ProfileInfo,
   ProgressEvent,
@@ -30,6 +32,8 @@ export const EV = {
   profile: 'auth:profile',
   accounts: 'auth:accounts',
   following: 'following:update',
+  followingProgress: 'following:progress',
+  collectFolders: 'collect:folders',
   closeRequest: 'window:close-request',
   focused: 'window:focused',
 } as const
@@ -75,6 +79,12 @@ export const onCloseRequest = (cb: (e: CloseRequest) => void): Promise<UnlistenF
 /** 关注列表更新（点「更新列表」后由后端推送） */
 export const onFollowing = (cb: (e: FollowingGroup) => void): Promise<UnlistenFn> =>
   listen<FollowingGroup>(EV.following, (ev) => cb(ev.payload))
+/** 关注列表更新进度 */
+export const onFollowingProgress = (
+  cb: (e: FollowingProgressEvent) => void,
+): Promise<UnlistenFn> =>
+  listen<FollowingProgressEvent>(EV.followingProgress, (ev) => cb(ev.payload))
+
 /** 窗口重新获得焦点（从托盘恢复）：用于同步后端最新状态 */
 export const onWindowFocused = (cb: () => void): Promise<UnlistenFn> =>
   listen(EV.focused, () => cb())
@@ -82,3 +92,9 @@ export const onWindowFocused = (cb: () => void): Promise<UnlistenFn> =>
 /** 抓取一开始就拿到用户名，供状态栏显示 */
 export const onFetchProfile = (cb: (e: FetchingProfile) => void): Promise<UnlistenFn> =>
   listen<FetchingProfile>(EV.fetchProfile, (ev) => cb(ev.payload))
+
+/** 收藏夹成员映射完成（全部收藏模式下给表格行补打所属收藏夹标签） */
+export const onCollectFolders = (
+  cb: (e: CollectFoldersEvent) => void,
+): Promise<UnlistenFn> =>
+  listen<CollectFoldersEvent>(EV.collectFolders, (ev) => cb(ev.payload))

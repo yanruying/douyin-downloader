@@ -21,6 +21,8 @@ pub struct AppState {
     /// 软件内预览用的本机流式媒体代理（首次预览时懒启动）。
     pub preview_proxy: tokio::sync::OnceCell<crate::net::preview::PreviewProxy>,
     pub settings: RwLock<Settings>,
+    /// 嵌入式 SQLite 数据库（历史用户不限条数、关注列表、增量抓取断点）。
+    pub db: Option<crate::db::DataDb>,
     pub app_dir: PathBuf,
     /// 每个模式一份状态（唯一数据源，前端表格只是它的投影）
     pub modes: RwLock<HashMap<String, ModeState>>,
@@ -33,6 +35,7 @@ pub struct AppState {
     /// 是否正在加账号（登录窗同一时刻只允许一个，新加账号要串行）
     pub account_login_busy: Arc<AtomicBool>,
     pub login_stop: Arc<AtomicBool>,
+    pub following_stop: Arc<AtomicBool>,
     pub speed_stop: Arc<AtomicBool>,
 }
 
@@ -47,6 +50,19 @@ impl AppState {
                 eprintln!("迁移旧账号配置失败：{e}");
             }
         }
+        // 初始化 SQLite 并无感导入旧 settings.json 里的历史用户与关注列表
+        let db = match crate::db::DataDb::open(&app_dir) {
+            Ok(d) => {
+                if let Err(e) = d.migrate_from_settings_if_needed(&settings) {
+                    eprintln!("迁移历史数据到 SQLite 失败：{e}");
+                }
+                Some(d)
+            }
+            Err(e) => {
+                eprintln!("打开 data.db 失败，将回退到 settings.json：{e}");
+                None
+            }
+        };
         let profile = active_profile(&settings);
 
         let mut modes = HashMap::new();
@@ -59,11 +75,14 @@ impl AppState {
             download_stop.insert(slug, Arc::new(AtomicBool::new(false)));
         }
 
+        let douyin = DouyinClient::new().expect("build douyin client");
+        douyin.set_safe_pace(settings.fetch_pace == "safe");
         Self {
-            douyin: DouyinClient::new().expect("build douyin client"),
+            douyin,
             download_client: crate::download::download_client().expect("build download client"),
             preview_proxy: tokio::sync::OnceCell::new(),
             settings: RwLock::new(settings),
+            db,
             app_dir,
             modes: RwLock::new(modes),
             fetch_stop: RwLock::new(fetch_stop),
@@ -71,23 +90,172 @@ impl AppState {
             profile: RwLock::new(profile),
             account_login_busy: Arc::new(AtomicBool::new(false)),
             login_stop: Arc::new(AtomicBool::new(false)),
+            following_stop: Arc::new(AtomicBool::new(false)),
             speed_stop: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn settings_snapshot(&self) -> Settings {
+        let mut s = self.settings.read().expect("settings poisoned").clone();
+        if let Some(db) = &self.db {
+            if let Ok(users) = db.list_history_users() {
+                s.users = users;
+            }
+            if let Ok(following) = db.list_following_groups() {
+                s.following = following;
+            }
+        }
+        s
+    }
+
+    /// 仅读写 `settings.json` 中的轻量配置（不覆盖 `users`/`following`）。
+    pub fn raw_settings_snapshot(&self) -> Settings {
         self.settings.read().expect("settings poisoned").clone()
     }
 
     pub fn save_settings(&self, s: Settings) -> crate::error::AppResult<()> {
         crate::config::save(&self.app_dir, &s)?;
+        self.douyin.set_safe_pace(s.fetch_pace == "safe");
         *self.settings.write().expect("settings poisoned") = s;
         Ok(())
     }
 
+    /// 历史用户列表（来自 SQLite，无数量上限；DB 不可用时退回 settings.json）。
+    pub fn history_users(&self) -> Vec<crate::models::UserEntry> {
+        if let Some(db) = &self.db {
+            if let Ok(list) = db.list_history_users() {
+                return list;
+            }
+        }
+        self.raw_settings_snapshot().users
+    }
+
+    /// 新增或更新单个历史用户（不设上限）。
+    pub fn upsert_history_user(&self, username: &str, sec_uid: &str) -> crate::error::AppResult<()> {
+        if let Some(db) = &self.db {
+            return db.upsert_history_user(username, sec_uid);
+        }
+        let mut s = self.raw_settings_snapshot();
+        if let Some(u) = s.users.iter_mut().find(|u| u.sec_uid == sec_uid) {
+            if !username.is_empty() && u.username != username {
+                u.username = username.to_string();
+                self.save_settings(s)?;
+            }
+            return Ok(());
+        }
+        s.users.push(crate::models::UserEntry {
+            username: username.to_string(),
+            sec_uid: sec_uid.to_string(),
+        });
+        self.save_settings(s)
+    }
+
+    /// 整体替换历史用户列表（供前端编辑/删除/刷新昵称）。
+    pub fn replace_history_users(
+        &self,
+        users: &[crate::models::UserEntry],
+    ) -> crate::error::AppResult<()> {
+        if let Some(db) = &self.db {
+            return db.replace_history_users(users);
+        }
+        let mut s = self.raw_settings_snapshot();
+        s.users = users.to_vec();
+        self.save_settings(s)
+    }
+
+    /// 读取增量抓取断点。
+    pub fn get_checkpoint(
+        &self,
+        mode: &str,
+        sec_uid: &str,
+    ) -> Option<crate::db::FetchCheckpoint> {
+        self.db
+            .as_ref()
+            .and_then(|db| db.get_checkpoint(mode, sec_uid).ok().flatten())
+    }
+
+    /// 合并更新增量抓取断点。
+    pub fn update_checkpoint(
+        &self,
+        mode: &str,
+        sec_uid: &str,
+        latest_create_time: i64,
+        new_ids: &[String],
+    ) {
+        if let Some(db) = &self.db {
+            let _ = db.update_checkpoint(mode, sec_uid, latest_create_time, new_ids);
+        }
+    }
+
+    /// 缓存单个用户的头像与昵称（供「已下载 → 用户列表」展示头像）。
+    pub fn cache_user_profile(&self, sec_uid: &str, nickname: &str, avatar_url: &str) {
+        if let Some(db) = &self.db {
+            let _ = db.upsert_user_profile(sec_uid, nickname, avatar_url);
+        }
+    }
+
+    /// 批量缓存用户头像（如更新关注列表后）。
+    pub fn cache_user_profiles_batch(&self, items: &[(String, String, String)]) {
+        if let Some(db) = &self.db {
+            let _ = db.upsert_user_profiles_batch(items);
+        }
+    }
+
+    /// 读取全部已缓存的用户头像映射（`sec_uid -> avatar_url`），并用已登录账号最新头像覆盖。
+    pub fn user_avatar_map(&self) -> std::collections::HashMap<String, String> {
+        let mut map = self
+            .db
+            .as_ref()
+            .and_then(|db| db.list_user_avatars().ok())
+            .unwrap_or_default();
+        for a in self.accounts() {
+            if !a.sec_uid.is_empty() && !a.avatar_url.is_empty() {
+                map.insert(a.sec_uid, a.avatar_url);
+            }
+        }
+        map
+    }
+
+    /// 读取全部已缓存的用户昵称映射（`sec_uid -> nickname`），用于「已下载 → 用户列表」仅显示用户名。
+    pub fn user_nickname_map(&self) -> std::collections::HashMap<String, String> {
+        let mut map = self
+            .db
+            .as_ref()
+            .and_then(|db| db.list_user_nicknames().ok())
+            .unwrap_or_default();
+        for a in self.accounts() {
+            if !a.sec_uid.is_empty() && !a.nickname.is_empty() {
+                map.insert(a.sec_uid, a.nickname);
+            }
+        }
+        map
+    }
+
+    /// 获取 SQLite 数据库统计信息 `(path, size_bytes, history_count, checkpoint_count)`。
+    pub fn storage_stats(&self) -> (String, u64, usize, usize) {
+        if let Some(db) = &self.db {
+            return db.storage_stats(&self.app_dir);
+        }
+        let p = self.app_dir.join("data.db");
+        (p.to_string_lossy().to_string(), 0, self.history_users().len(), 0)
+    }
+
+    /// 清空全部增量抓取断点。
+    pub fn clear_checkpoints(&self) -> crate::error::AppResult<usize> {
+        if let Some(db) = &self.db {
+            return db.clear_checkpoints();
+        }
+        Ok(0)
+    }
+
     /// 某个账号缓存的关注列表。
     pub fn following_of(&self, account_id: &str) -> crate::models::FollowingGroup {
-        let s = self.settings_snapshot();
+        if let Some(db) = &self.db {
+            if let Ok(g) = db.get_following_group(account_id) {
+                return g;
+            }
+        }
+        let s = self.raw_settings_snapshot();
         s.following
             .iter()
             .find(|g| g.account_id == account_id)
@@ -106,7 +274,10 @@ impl AppState {
         &self,
         group: crate::models::FollowingGroup,
     ) -> crate::error::AppResult<()> {
-        let mut s = self.settings_snapshot();
+        if let Some(db) = &self.db {
+            return db.set_following_group(&group);
+        }
+        let mut s = self.raw_settings_snapshot();
         match s.following.iter_mut().find(|g| g.account_id == group.account_id) {
             Some(slot) => *slot = group,
             None => s.following.push(group),
@@ -209,7 +380,7 @@ impl AppState {
     /// 侧栏与账号列表必须一致，所以两边一起写。
     pub fn set_profile(&self, p: ProfileInfo) {
         *self.profile.write().expect("profile poisoned") = p.clone();
-        let mut s = self.settings_snapshot();
+        let mut s = self.raw_settings_snapshot();
         s.nickname = p.nickname.clone();
         s.unique_id = p.unique_id.clone();
         s.avatar_url = p.avatar_url.clone();
@@ -279,7 +450,7 @@ impl AppState {
 
     /// 把某个账号设为当前账号，并把 cookie/资料同步成它的。
     pub fn set_active_account(&self, id: &str) -> crate::error::AppResult<()> {
-        let mut s = self.settings_snapshot();
+        let mut s = self.raw_settings_snapshot();
         let Some(a) = s.accounts.iter().find(|a| a.id == id).cloned() else {
             return Err(crate::error::AppError::msg("账号不存在"));
         };
@@ -298,7 +469,7 @@ impl AppState {
     /// 插入或更新一个账号（同 id 视为同一账号，登录结果覆盖旧 cookie）。
     /// 新账号自动设为当前账号。
     pub fn upsert_account(&self, account: Account) -> crate::error::AppResult<()> {
-        let mut s = self.settings_snapshot();
+        let mut s = self.raw_settings_snapshot();
         match s.accounts.iter_mut().find(|a| a.id == account.id) {
             Some(existing) => *existing = account.clone(),
             None => s.accounts.push(account.clone()),
@@ -317,7 +488,7 @@ impl AppState {
 
     /// 删掉一个账号。删的若是当前账号，自动切到剩下的第一个。
     pub fn remove_account(&self, id: &str) -> crate::error::AppResult<()> {
-        let mut s = self.settings_snapshot();
+        let mut s = self.raw_settings_snapshot();
         let before = s.accounts.len();
         s.accounts.retain(|a| a.id != id);
         if s.accounts.len() == before {
@@ -357,7 +528,7 @@ impl AppState {
     /// 更新已存在账号的资料（不动当前账号选择）。
     /// 用于「cookie 有效但本地没缓存头像」时补拉资料，不该顺手切换账号。
     pub fn upsert_existing_account(&self, account: Account) -> crate::error::AppResult<()> {
-        let mut s = self.settings_snapshot();
+        let mut s = self.raw_settings_snapshot();
         let Some(existing) = s.accounts.iter_mut().find(|a| a.id == account.id) else {
             return Err(crate::error::AppError::msg("账号不存在"));
         };

@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod commands;
 pub mod config;
+pub mod db;
 pub mod douyin;
 pub mod download;
 pub mod error;
@@ -100,6 +101,10 @@ pub fn run() {
             commands::lookup_profile,
             commands::get_following,
             commands::refresh_following,
+            commands::stop_following,
+            commands::get_storage_stats,
+            commands::clear_checkpoints,
+            commands::list_collect_folders,
             commands::start_fetch,
             commands::batch_fetch,
             commands::stop_fetch,
@@ -121,6 +126,7 @@ pub fn run() {
             commands::open_external,
             commands::preview_media_url,
             commands::list_downloaded,
+            commands::refresh_user_avatars,
             commands::preview_local_file,
             commands::delete_downloaded_files,
             commands::download_base,

@@ -8,7 +8,7 @@ import { api } from '@/api/ipc'
 const version = ref('')
 
 onMounted(async () => {
-  version.value = await api.appVersion().catch(() => '4.1.10')
+  version.value = await api.appVersion().catch(() => '4.1.12')
 })
 
 const links = [

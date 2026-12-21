@@ -86,6 +86,15 @@ const activeAvatar = computed(
 const avatarBroken = ref(false)
 watch(activeAvatar, () => (avatarBroken.value = false))
 
+/** 账号切换浮层中每个账号头像的失败状态（URL 更新时自动清除） */
+const brokenRowAvatars = ref<Record<string, boolean>>({})
+watch(
+  () => accounts.value.map((a) => `${a.id}:${a.avatarUrl}`).join('|'),
+  () => {
+    brokenRowAvatars.value = {}
+  },
+)
+
 const avatarLetter = computed(() =>
   (activeAccount.value?.nickname || profile.value.nickname || '?').slice(0, 1),
 )
@@ -155,7 +164,13 @@ function logout() {
               :class="{ active: a.active, dead: a.status !== 'ok' }"
               @click="pickAccount(a.id, a.active)"
             >
-              <img v-if="a.avatarUrl" :src="a.avatarUrl" alt="" class="row-avatar" />
+              <img
+                v-if="a.avatarUrl && !brokenRowAvatars[a.id]"
+                :src="a.avatarUrl"
+                alt=""
+                class="row-avatar"
+                @error="brokenRowAvatars[a.id] = true"
+              />
               <span v-else class="row-avatar placeholder">
                 {{ (a.nickname || '?').slice(0, 1) }}
               </span>

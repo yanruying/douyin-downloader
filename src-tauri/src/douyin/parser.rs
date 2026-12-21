@@ -128,6 +128,44 @@ fn mix_of(a: &Aweme) -> Option<String> {
         .cloned()
 }
 
+fn best_cover_url(v: &VideoInfo) -> String {
+    for src in [v.cover.as_ref(), v.origin_cover.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(u) = src.url_list.first().filter(|s| !s.is_empty()) {
+            return u.clone();
+        }
+    }
+    String::new()
+}
+
+/// 抽取一条 aweme 的 `(aweme_id, create_time, is_top)`，供增量抓取断点与边界判定使用。
+pub fn aweme_meta(value: &serde_json::Value) -> (String, i64, bool) {
+    let id = value
+        .get("aweme_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let create_time = value
+        .get("create_time")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+        })
+        .unwrap_or(0);
+    let is_top = value
+        .get("is_top")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_bool().map(|b| if b { 1 } else { 0 }))
+                .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+        })
+        .unwrap_or(0)
+        != 0;
+    (id, create_time, is_top)
+}
+
 fn date_of(a: &Aweme) -> String {
     // 时间戳按本地时区格式化
     a.create_time
@@ -191,6 +229,7 @@ pub fn parse_aweme(value: &serde_json::Value, owner: &Owner) -> Vec<TaskRow> {
             let preview_url = best_preview_url(v).unwrap_or_else(|| url.clone());
             if !is_album || is_real_video(v, &url) {
                 let ext = extension_from_url(&url, ".mp4");
+                let cover_url = best_cover_url(v);
                 rows.push(TaskRow {
                     id: make_id(&aweme_id, &mut seq),
                     aweme_id: aweme_id.clone(),
@@ -205,6 +244,9 @@ pub fn parse_aweme(value: &serde_json::Value, owner: &Owner) -> Vec<TaskRow> {
                     url,
                     play_url,
                     preview_url,
+                    cover_url,
+                    live_photo_url: String::new(),
+                    folders: Vec::new(),
                     ext,
                     is_image: false,
                     data_size,
@@ -229,6 +271,14 @@ pub fn parse_aweme(value: &serde_json::Value, owner: &Owner) -> Vec<TaskRow> {
                         // 且带 Referer 防盗链的裸 CDN 直链，浏览器裸开 403。
                         let play_url = best_play_url(v).unwrap_or_else(|| url.clone());
                         let preview_url = best_preview_url(v).unwrap_or_else(|| url.clone());
+                        let cover_url = {
+                            let c = best_cover_url(v);
+                            if !c.is_empty() {
+                                c
+                            } else {
+                                img.url_list.first().cloned().unwrap_or_default()
+                            }
+                        };
                         rows.push(TaskRow {
                             id: make_id(&aweme_id, &mut seq),
                             aweme_id: aweme_id.clone(),
@@ -242,6 +292,18 @@ pub fn parse_aweme(value: &serde_json::Value, owner: &Owner) -> Vec<TaskRow> {
                             url_hash: md5_short(&url),
                             play_url,
                             preview_url,
+                            cover_url,
+                            live_photo_url: img
+                                .url_list
+                                .iter()
+                                .find(|u| {
+                                    let l = u.to_ascii_lowercase();
+                                    l.contains(".jpeg") || l.contains(".jpg")
+                                })
+                                .cloned()
+                                .or_else(|| img.url_list.last().cloned())
+                                .unwrap_or_default(),
+                            folders: Vec::new(),
                             url,
                             ext,
                             is_image: true,
@@ -256,6 +318,7 @@ pub fn parse_aweme(value: &serde_json::Value, owner: &Owner) -> Vec<TaskRow> {
                 if !url.is_empty() {
                     idx += 1;
                     let ext = extension_from_url(url, ".jpg");
+                    let cover_url = img.url_list.first().cloned().unwrap_or_else(|| url.clone());
                     rows.push(TaskRow {
                         id: make_id(&aweme_id, &mut seq),
                         aweme_id: aweme_id.clone(),
@@ -269,6 +332,9 @@ pub fn parse_aweme(value: &serde_json::Value, owner: &Owner) -> Vec<TaskRow> {
                         url_hash: md5_short(url),
                         play_url: url.clone(),
                         preview_url: url.clone(),
+                        cover_url,
+                        live_photo_url: String::new(),
+                        folders: Vec::new(),
                         url: url.clone(),
                         ext,
                         is_image: true,
@@ -567,5 +633,26 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].url, "https://cdn/4k_h265.mp4", "下载仍取最高码率");
         assert_eq!(rows[0].preview_url, "https://cdn/1080_h264.mp4", "内嵌预览优先 H.264 防黑屏");
+    }
+
+    #[test]
+    fn extracts_cover_url_and_aweme_meta_is_top() {
+        let v = serde_json::json!({
+            "aweme_id": "7300000000000000010",
+            "desc": "置顶带封面",
+            "create_time": 1704153600i64,
+            "is_top": 1,
+            "video": {
+                "cover": {"url_list": ["https://p3.example/cover.webp"]},
+                "origin_cover": {"url_list": ["https://p3.example/origin.jpg"]},
+                "bit_rate": [{"bit_rate": 1000, "play_addr": {"url_list": ["https://cdn/v.mp4"]}}]
+            }
+        });
+        let rows = parse_aweme(&v, &Owner::default());
+        assert_eq!(rows[0].cover_url, "https://p3.example/cover.webp");
+        let (id, ct, is_top) = aweme_meta(&v);
+        assert_eq!(id, "7300000000000000010");
+        assert_eq!(ct, 1704153600);
+        assert!(is_top);
     }
 }

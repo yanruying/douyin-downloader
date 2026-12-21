@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { computeMarqueeBox, filterTasks } from '@/utils/filter'
+import { computeMarqueeBox, FILTER_NONE, filterTasks } from '@/utils/filter'
 import type { TaskRow } from '@/types/models'
 
 function makeRow(overrides: Partial<TaskRow>): TaskRow {
@@ -48,6 +48,35 @@ describe('filterTasks', () => {
   it('关键词与类型筛选同时生效', () => {
     expect(filterTasks(rows, ['image'], '2025-05')).toEqual([])
     expect(filterTasks(rows, ['video', 'live'], '2025-05').map((r) => r.id)).toEqual(['1', '3'])
+  })
+
+  it('按合集筛选（含未加入合集）', () => {
+    expect(
+      filterTasks(rows, ['video', 'image', 'live'], '', { mixes: ['旅行合集'] }).map((r) => r.id),
+    ).toEqual(['1'])
+    expect(
+      filterTasks(rows, ['video', 'image', 'live'], '', { mixes: [FILTER_NONE] }).map((r) => r.id),
+    ).toEqual(['3'])
+    expect(
+      filterTasks(rows, ['video', 'image', 'live'], '', { mixes: ['美食日记', FILTER_NONE] }).map((r) => r.id),
+    ).toEqual(['2', '3'])
+  })
+
+  it('按收藏夹筛选（支持多收藏夹标签与未分类）', () => {
+    const fRows: TaskRow[] = [
+      makeRow({ id: 'a', folders: ['111', '222'] }),
+      makeRow({ id: 'b', folders: ['222'] }),
+      makeRow({ id: 'c', folders: [] }),
+    ]
+    expect(
+      filterTasks(fRows, ['video', 'image', 'live'], '', { folders: ['111'] }).map((r) => r.id),
+    ).toEqual(['a'])
+    expect(
+      filterTasks(fRows, ['video', 'image', 'live'], '', { folders: ['222'] }).map((r) => r.id),
+    ).toEqual(['a', 'b'])
+    expect(
+      filterTasks(fRows, ['video', 'image', 'live'], '', { folders: [FILTER_NONE] }).map((r) => r.id),
+    ).toEqual(['c'])
   })
 })
 

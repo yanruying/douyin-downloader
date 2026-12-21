@@ -20,6 +20,7 @@ use crate::models::{CookieStatus, FetchMode, ProfileInfo};
 pub struct DouyinClient {
     pub client: reqwest::Client,
     pub sim: Arc<dyn SignatureProvider>,
+    safe_pace: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl DouyinClient {
@@ -27,17 +28,32 @@ impl DouyinClient {
         Ok(Self {
             client: api::client()?,
             sim: Arc::new(AbogusProvider::new(Some(api::UA.to_string()))),
+            safe_pace: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
+    pub fn set_safe_pace(&self, on: bool) {
+        self.safe_pace.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn new_ctx(&self, cookie: String) -> api::FetchCtx {
+        let mut ctx = api::FetchCtx::new(self.client.clone(), self.sim.clone(), cookie);
+        ctx.safe_pace = self.safe_pace.load(std::sync::atomic::Ordering::Relaxed);
+        ctx
+    }
+
     pub async fn check_cookie(&self, cookie: &str) -> CookieStatus {
+        self.check_cookie_profile(cookie).await.0
+    }
+
+    /// 校验 Cookie 并同时返回最新用户资料（零额外网络请求，用于顺手刷新过期头像）。
+    pub async fn check_cookie_profile(&self, cookie: &str) -> (CookieStatus, Option<ProfileInfo>) {
         if cookie.len() < 50 || !cookie.contains("sessionid") {
-            return CookieStatus::Empty;
+            return (CookieStatus::Empty, None);
         }
-        if api::self_profile_ok(&self.client, cookie).await {
-            CookieStatus::Ok
-        } else {
-            CookieStatus::Expired
+        match api::fetch_self_profile(&self.client, cookie).await {
+            Ok(p) => (CookieStatus::Ok, Some(p)),
+            Err(_) => (CookieStatus::Expired, None),
         }
     }
 
@@ -64,8 +80,26 @@ impl DouyinClient {
     where
         S: Fn() -> bool,
     {
-        let ctx = api::FetchCtx::new(self.client.clone(), self.sim.clone(), cookie.to_string());
+        let ctx = self.new_ctx(cookie.to_string());
         ctx.fetch_following(sec_user_id, should_stop).await
+    }
+
+    /// 抓关注列表（支持进度回调 + 可选增量快速同步）。
+    pub async fn fetch_following_with_progress<S, P>(
+        &self,
+        sec_user_id: &str,
+        cookie: &str,
+        known_ids: Option<&std::collections::HashSet<String>>,
+        should_stop: S,
+        on_progress: P,
+    ) -> AppResult<api::FollowingOutcome>
+    where
+        S: Fn() -> bool,
+        P: FnMut(usize, i64),
+    {
+        let ctx = self.new_ctx(cookie.to_string());
+        ctx.fetch_following_with_progress(sec_user_id, known_ids, should_stop, on_progress)
+            .await
     }
 
     /// 抓取作品。`on_page` 每页回调一次，携带该页原始 aweme，调用方应当
@@ -162,8 +196,64 @@ impl DouyinClient {
         // 这样抓取过程中底部状态栏就能显示「正在获取 某某 的作品」
         on_profile(&profile);
 
-        let ctx = api::FetchCtx::new(self.client.clone(), self.sim.clone(), cookie.to_string());
+        let ctx = self.new_ctx(cookie.to_string());
         let outcome = ctx.fetch_all(&sec, mode, should_stop, on_page).await?;
+        Ok((profile, outcome))
+    }
+
+    /// 获取当前登录账号创建的收藏夹列表。
+    pub async fn list_collect_folders(
+        &self,
+        cookie: &str,
+    ) -> AppResult<Vec<crate::models::CollectFolder>> {
+        let ctx = self.new_ctx(cookie.to_string());
+        ctx.fetch_collects_list().await
+    }
+
+    /// 抓取当前登录账号某个指定收藏夹内的全部作品。
+    pub async fn fetch_collect_folder<F, S, P>(
+        &self,
+        collects_id: &str,
+        cookie: &str,
+        should_stop: S,
+        on_profile: P,
+        on_page: F,
+    ) -> AppResult<(ProfileInfo, api::FetchOutcome)>
+    where
+        F: FnMut(u32, &[Value]),
+        S: FnMut() -> bool,
+        P: FnOnce(&ProfileInfo),
+    {
+        let profile = api::fetch_self_profile(&self.client, cookie).await?;
+        on_profile(&profile);
+        let ctx = self.new_ctx(cookie.to_string());
+        let outcome = ctx
+            .fetch_collect_folder_videos(collects_id, should_stop, on_page)
+            .await?;
+        Ok((profile, outcome))
+    }
+
+    /// 串行抓取（支持可选的增量抓取边界）。
+    pub async fn fetch_all_with_boundary<F, S, P>(
+        &self,
+        url: &str,
+        cookie: &str,
+        mode: FetchMode,
+        boundary: Option<&api::IncrementalBoundary>,
+        should_stop: S,
+        on_profile: P,
+        on_page: F,
+    ) -> AppResult<(ProfileInfo, api::FetchOutcome)>
+    where
+        F: FnMut(u32, &[Value]),
+        S: FnMut() -> bool,
+        P: FnOnce(&ProfileInfo),
+    {
+        let (profile, sec) = self.resolve_target(url, cookie, mode, on_profile).await?;
+        let ctx = self.new_ctx(cookie.to_string());
+        let outcome = ctx
+            .fetch_all_with_boundary(&sec, mode, boundary, should_stop, on_page)
+            .await?;
         Ok((profile, outcome))
     }
 
@@ -253,18 +343,14 @@ impl DouyinClient {
         if cookies.len() < 2 {
             // 收敛后只剩一份（点赞模式的常态）：并行已无意义，直接串行。
             // 不能再走 fetch_all —— 它会把 on_profile 再调一次，而这里已经消费掉了。
-            let ctx = api::FetchCtx::new(
-                self.client.clone(),
-                self.sim.clone(),
-                cookies[0].clone(),
-            );
+            let ctx = self.new_ctx(cookies[0].clone());
             let outcome = ctx.fetch_all(&sec, mode, should_stop, on_page).await?;
             return Ok((profile, outcome));
         }
 
         let ctxs: Vec<api::FetchCtx> = cookies
             .iter()
-            .map(|c| api::FetchCtx::new(self.client.clone(), self.sim.clone(), c.clone()))
+            .map(|c| self.new_ctx(c.clone()))
             .collect();
         let outcome =
             api::FetchCtx::fetch_concurrent(&ctxs, &sec, mode, &should_stop, on_page).await?;

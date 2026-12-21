@@ -178,6 +178,11 @@ pub struct VideoInfo {
     pub play_addr: Option<PlayAddr>,
     #[serde(default)]
     pub play_addr_h264: Option<PlayAddr>,
+    /// 轻量静态封面（实测 `p3-pc-sign.douyinpic.com`，无 Referer 亦可直接加载）。
+    #[serde(default)]
+    pub cover: Option<UrlList>,
+    #[serde(default)]
+    pub origin_cover: Option<UrlList>,
 }
 
 #[derive(Debug, Deserialize, Default, Clone)]
@@ -252,6 +257,9 @@ pub struct Aweme {
     pub desc: Option<String>,
     #[serde(default)]
     pub create_time: Option<i64>,
+    /// 置顶标记（1 = 置顶，0 = 普通）；增量抓取用于避免被老置顶作品误停。
+    #[serde(default, deserialize_with = "lenient_i64")]
+    pub is_top: Option<i64>,
     #[serde(default)]
     pub video: Option<VideoInfo>,
     #[serde(default)]

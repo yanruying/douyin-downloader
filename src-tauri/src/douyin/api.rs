@@ -145,6 +145,37 @@ impl RequestProfile {
         v
     }
 
+    /// 收藏夹列表（用户自建收藏夹）。实测需要 `x-tt-argus: 1` + `a_bogus`。
+    pub fn collects_list_params(cursor: i64, count: u32) -> Vec<(String, String)> {
+        let mut v = vec![
+            ("device_platform".into(), "webapp".into()),
+            ("aid".into(), "6383".into()),
+            ("channel".into(), "channel_pc_web".into()),
+            ("count".into(), count.clamp(1, COLLECT_PAGE_COUNT).to_string()),
+            ("cursor".into(), cursor.to_string()),
+        ];
+        v.extend(Self::common_params());
+        v
+    }
+
+    /// 某个自建收藏夹内的作品列表。实测需要 `x-tt-argus: 1` + `a_bogus`。
+    pub fn collects_video_list_params(
+        collects_id: &str,
+        cursor: i64,
+        count: u32,
+    ) -> Vec<(String, String)> {
+        let mut v = vec![
+            ("device_platform".into(), "webapp".into()),
+            ("aid".into(), "6383".into()),
+            ("channel".into(), "channel_pc_web".into()),
+            ("collects_id".into(), collects_id.into()),
+            ("count".into(), count.clamp(1, COLLECT_PAGE_COUNT).to_string()),
+            ("cursor".into(), cursor.to_string()),
+        ];
+        v.extend(Self::common_params());
+        v
+    }
+
     fn common_params() -> Vec<(String, String)> {
         vec![
             ("update_version_code".into(), "170400".into()),
@@ -460,6 +491,8 @@ pub struct FetchCtx {
     /// 覆盖接口域名。仅供测试把请求指向本地 mock 服务。
     #[doc(hidden)]
     pub base_override: Option<String>,
+    /// 保守抓取节奏：拉大翻页间隔以降低大列表触发风控概率。
+    pub safe_pace: bool,
 }
 
 impl FetchCtx {
@@ -470,6 +503,7 @@ impl FetchCtx {
             sim,
             cookie,
             base_override: None,
+            safe_pace: false,
         }
     }
 
@@ -480,6 +514,33 @@ impl FetchCtx {
         }
     }
 }
+
+/// 增量抓取边界：用于「仅获取更新」模式。
+///
+/// 主页/点赞/收藏列表按时间倒序返回，但第 1 页顶部可能包含置顶的旧作品；
+/// 因此遇到 `is_top == 1` 的旧条目时只跳过、不计入停止计数，
+/// 仅当连续 `STOP_AFTER_OLD` 条**非置顶**旧条目出现时才停止翻页。
+#[derive(Debug, Clone, Default)]
+pub struct IncrementalBoundary {
+    pub latest_create_time: i64,
+    pub recent_ids: std::collections::HashSet<String>,
+}
+
+impl IncrementalBoundary {
+    pub fn is_active(&self) -> bool {
+        self.latest_create_time > 0 || !self.recent_ids.is_empty()
+    }
+
+    pub fn is_known(&self, id: &str, create_time: i64) -> bool {
+        if !id.is_empty() && self.recent_ids.contains(id) {
+            return true;
+        }
+        self.latest_create_time > 0 && create_time > 0 && create_time <= self.latest_create_time
+    }
+}
+
+/// 连续遇到多少条非置顶已知作品后停止增量翻页。
+const INCREMENTAL_STOP_AFTER_OLD: u32 = 10;
 
 /// 分页结果。
 ///
@@ -632,12 +693,25 @@ impl FetchCtx {
         sec_user_id: &str,
         should_stop: impl Fn() -> bool,
     ) -> AppResult<FollowingOutcome> {
+        self.fetch_following_with_progress(sec_user_id, None, should_stop, |_, _| {})
+            .await
+    }
+
+    /// 抓关注列表（支持进度回调 + 可选增量快速同步：遇到连续 2 页全为已知用户即停止）。
+    pub async fn fetch_following_with_progress(
+        &self,
+        sec_user_id: &str,
+        known_ids: Option<&std::collections::HashSet<String>>,
+        should_stop: impl Fn() -> bool,
+        mut on_progress: impl FnMut(usize, i64),
+    ) -> AppResult<FollowingOutcome> {
         let mut users: Vec<FollowingUser> = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut max_time = 0i64;
         let mut total = -1i64;
         let mut empty_pages = 0u32;
         let mut repeat_pages = 0u32;
+        let mut known_pages = 0u32;
         let mut page = 0u32;
         let mut warning: Option<String> = None;
         let mut stopped = false;
@@ -652,9 +726,9 @@ impl FetchCtx {
                 break;
             }
 
+            let started = Instant::now();
             let result = self.following_page(sec_user_id, max_time).await;
             page += 1;
-            let started = Instant::now();
 
             let pg = match result {
                 Ok(p) => p,
@@ -685,10 +759,27 @@ impl FetchCtx {
             } else {
                 empty_pages = 0;
                 let mut fresh = 0usize;
+                let mut brand_new_vs_cache = 0usize;
                 for u in pg.users {
+                    if let Some(k) = known_ids {
+                        if !k.contains(&u.sec_uid) {
+                            brand_new_vs_cache += 1;
+                        }
+                    }
                     if seen.insert(u.sec_uid.clone()) {
                         users.push(u);
                         fresh += 1;
+                    }
+                }
+                on_progress(users.len(), total);
+                if known_ids.is_some() {
+                    if brand_new_vs_cache == 0 {
+                        known_pages += 1;
+                        if known_pages >= 2 {
+                            break;
+                        }
+                    } else {
+                        known_pages = 0;
                     }
                 }
                 if fresh == 0 {
@@ -787,6 +878,22 @@ impl FetchCtx {
         &self,
         sec_user_id: &str,
         mode: FetchMode,
+        should_stop: S,
+        on_page: F,
+    ) -> AppResult<FetchOutcome>
+    where
+        F: FnMut(u32, &[Value]),
+        S: FnMut() -> bool,
+    {
+        self.fetch_all_with_boundary(sec_user_id, mode, None, should_stop, on_page)
+            .await
+    }
+
+    pub async fn fetch_all_with_boundary<F, S>(
+        &self,
+        sec_user_id: &str,
+        mode: FetchMode,
+        boundary: Option<&IncrementalBoundary>,
         mut should_stop: S,
         mut on_page: F,
     ) -> AppResult<FetchOutcome>
@@ -796,8 +903,14 @@ impl FetchCtx {
     {
         // 收藏是 POST + body 分页，单独走一条路径
         if mode == FetchMode::Collect {
-            return self.fetch_collect(sec_user_id, should_stop, on_page).await;
+            return self
+                .fetch_collect_with_boundary(sec_user_id, boundary, should_stop, on_page)
+                .await;
         }
+
+        let inc = boundary.filter(|b| b.is_active());
+        let mut consecutive_old = 0u32;
+        let mut hit_boundary = false;
 
         let mut count = 0u32;
         let mut page = 1u32;
@@ -922,12 +1035,39 @@ impl FetchCtx {
                     seen_ids.insert(id.to_string());
                 }
             }
-            if !empty_page {
+            if let Some(b) = inc {
+                // 增量模式：跳过已抓过的旧作品（忽略置顶项对停止判定的干扰）
+                let mut page_new: Vec<Value> = Vec::new();
+                for v in &list {
+                    let (id, create_time, is_top) = crate::douyin::parser::aweme_meta(v);
+                    if b.is_known(&id, create_time) {
+                        if !is_top {
+                            consecutive_old += 1;
+                            if consecutive_old >= INCREMENTAL_STOP_AFTER_OLD {
+                                hit_boundary = true;
+                            }
+                        }
+                        continue;
+                    }
+                    if !is_top {
+                        consecutive_old = 0;
+                    }
+                    page_new.push(v.clone());
+                }
+                if !page_new.is_empty() {
+                    count += page_new.len() as u32;
+                    on_page(page, &page_new);
+                }
+            } else if !empty_page {
                 count += fresh as u32;
                 on_page(page, &list);
             }
             // 原始 JSON 到此为止：回调已经把需要的数据取走，立即释放
             drop(list);
+
+            if hit_boundary {
+                break;
+            }
 
             if empty_page {
                 empty_pages += 1;
@@ -955,7 +1095,11 @@ impl FetchCtx {
             page += 1;
 
             let elapsed = started.elapsed().as_secs_f64();
-            let delay = (elapsed * 0.5).clamp(0.1, 1.0);
+            let delay = if self.safe_pace {
+                (elapsed * 1.2).clamp(0.6, 2.5)
+            } else {
+                (elapsed * 0.5).clamp(0.1, 1.0)
+            };
             tokio::time::sleep(Duration::from_secs_f64(delay)).await;
 
             // has_more 只作为提示，不当作终止条件。
@@ -1001,9 +1145,10 @@ impl FetchCtx {
     }
 
     /// 收藏夹：POST，分页参数在 body。
-    async fn fetch_collect<F, S>(
+    async fn fetch_collect_with_boundary<F, S>(
         &self,
         sec_user_id: &str,
+        boundary: Option<&IncrementalBoundary>,
         mut should_stop: S,
         mut on_page: F,
     ) -> AppResult<FetchOutcome>
@@ -1012,6 +1157,9 @@ impl FetchCtx {
         S: FnMut() -> bool,
     {
         let base = self.endpoint("/aweme/v1/web/aweme/listcollection/");
+        let inc = boundary.filter(|b| b.is_active());
+        let mut consecutive_old = 0u32;
+        let mut hit_boundary = false;
         let mut count = 0u32;
         let mut page = 1u32;
         let mut cursor = 0i64;
@@ -1154,11 +1302,37 @@ impl FetchCtx {
                     seen_ids.insert(id.to_string());
                 }
             }
-            if !list.is_empty() {
+            if let Some(b) = inc {
+                let mut page_new: Vec<Value> = Vec::new();
+                for v in &list {
+                    let (id, create_time, is_top) = crate::douyin::parser::aweme_meta(v);
+                    if b.is_known(&id, create_time) {
+                        if !is_top {
+                            consecutive_old += 1;
+                            if consecutive_old >= INCREMENTAL_STOP_AFTER_OLD {
+                                hit_boundary = true;
+                            }
+                        }
+                        continue;
+                    }
+                    if !is_top {
+                        consecutive_old = 0;
+                    }
+                    page_new.push(v.clone());
+                }
+                if !page_new.is_empty() {
+                    count += page_new.len() as u32;
+                    on_page(page, &page_new);
+                }
+            } else if !list.is_empty() {
                 count += fresh as u32;
                 on_page(page, &list);
             }
             drop(list);
+
+            if hit_boundary {
+                break;
+            }
 
             if fresh == 0 && !list_was_empty {
                 repeat_pages += 1;
@@ -1194,7 +1368,190 @@ impl FetchCtx {
                 break;
             }
 
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(Duration::from_millis(if self.safe_pace { 900 } else { 300 })).await;
+        }
+        Ok(FetchOutcome {
+            count,
+            warning,
+            stopped,
+        })
+    }
+
+    /// 获取当前登录账号创建的收藏夹列表（`GET /aweme/v1/web/collects/list/`）。
+    pub async fn fetch_collects_list(&self) -> AppResult<Vec<crate::models::CollectFolder>> {
+        let base = self.endpoint("/aweme/v1/web/collects/list/");
+        let mut cursor = 0i64;
+        let mut visited = std::collections::HashSet::from([0i64]);
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut out = Vec::new();
+
+        for _ in 0..50 {
+            let qs = urlencode(&RequestProfile::collects_list_params(cursor, COLLECT_PAGE_COUNT));
+            let (signed, _) = self.sim.sign(&qs, "");
+            let url = format!("{base}?{signed}");
+            let text = get_text(&self.client, &url, &self.cookie, "https://www.douyin.com/").await?;
+            let root: Value = serde_json::from_str(&text)
+                .map_err(|e| AppError::msg(format!("收藏夹列表解析失败: {e}")))?;
+            let code = root.get("status_code").and_then(|v| v.as_i64()).unwrap_or(0);
+            if code != 0 {
+                return Err(AppError::msg(describe_code(code)));
+            }
+            if let Some(arr) = root.get("collects_list").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let id = item
+                        .get("collects_id_str")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .or_else(|| {
+                            item.get("collects_id")
+                                .and_then(|v| v.as_i64())
+                                .map(|n| n.to_string())
+                        })
+                        .unwrap_or_default();
+                    if id.is_empty() || !seen_ids.insert(id.clone()) {
+                        continue;
+                    }
+                    let name = item
+                        .get("collects_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("未命名收藏夹")
+                        .to_string();
+                    let total = lenient_field_i64(item.get("total_number")).unwrap_or(0);
+                    out.push(crate::models::CollectFolder { id, name, total });
+                }
+            }
+            let has_more = lenient_field_bool(root.get("has_more"));
+            let next = lenient_field_i64(root.get("cursor")).unwrap_or(cursor);
+            if !has_more || next == cursor || !visited.insert(next) {
+                break;
+            }
+            cursor = next;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        Ok(out)
+    }
+
+    /// 抓取指定收藏夹内的全部作品（`GET /aweme/v1/web/collects/video/list/`）。
+    pub async fn fetch_collect_folder_videos<F, S>(
+        &self,
+        collects_id: &str,
+        mut should_stop: S,
+        mut on_page: F,
+    ) -> AppResult<FetchOutcome>
+    where
+        F: FnMut(u32, &[Value]),
+        S: FnMut() -> bool,
+    {
+        let base = self.endpoint("/aweme/v1/web/collects/video/list/");
+        let mut cursor = 0i64;
+        let mut page = 1u32;
+        let mut count = 0u32;
+        let mut page_retry = 0u32;
+        let mut warning: Option<String> = None;
+        let mut stopped = false;
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut visited_cursors = std::collections::HashSet::from([0i64]);
+        let mut empty_pages = 0u32;
+
+        loop {
+            if should_stop() {
+                stopped = true;
+                break;
+            }
+            let qs = urlencode(&RequestProfile::collects_video_list_params(
+                collects_id,
+                cursor,
+                COLLECT_PAGE_COUNT,
+            ));
+            let (signed, _) = self.sim.sign(&qs, "");
+            let url = format!("{base}?{signed}");
+
+            let root_res = async {
+                let text =
+                    get_text(&self.client, &url, &self.cookie, "https://www.douyin.com/").await?;
+                let root: Value = serde_json::from_str(&text)
+                    .map_err(|e| AppError::msg(format!("收藏夹内容解析失败: {e}")))?;
+                Ok::<_, AppError>(root)
+            }
+            .await;
+
+            let root = match root_res {
+                Ok(r) => r,
+                Err(e) => {
+                    if count == 0 {
+                        return Err(e);
+                    }
+                    if page_retry < MAX_PAGE_RETRIES {
+                        page_retry += 1;
+                        tokio::time::sleep(retry_backoff(page_retry)).await;
+                        continue;
+                    }
+                    warning = Some(format!("第 {page} 页中断（{e}），已保留前 {}", page - 1));
+                    break;
+                }
+            };
+
+            let code = root.get("status_code").and_then(|v| v.as_i64()).unwrap_or(0);
+            let list: Vec<Value> = root
+                .get("aweme_list")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if code != 0 && list.is_empty() {
+                if is_rate_limited(code) && page_retry < MAX_PAGE_RETRIES {
+                    page_retry += 1;
+                    tokio::time::sleep(retry_backoff(page_retry)).await;
+                    continue;
+                }
+                let detail = describe_code(code);
+                if count == 0 {
+                    return Err(AppError::msg(detail));
+                }
+                warning = Some(format!("第 {page} 页中断（{detail}），已保留前 {}", page - 1));
+                break;
+            }
+            page_retry = 0;
+
+            if list.is_empty() {
+                empty_pages += 1;
+                if empty_pages >= 3 {
+                    break;
+                }
+            } else {
+                empty_pages = 0;
+                let fresh = list
+                    .iter()
+                    .filter(|v| {
+                        v.get("aweme_id")
+                            .and_then(|x| x.as_str())
+                            .map(|id| !seen_ids.contains(id))
+                            .unwrap_or(true)
+                    })
+                    .count();
+                for v in &list {
+                    if let Some(id) = v.get("aweme_id").and_then(|x| x.as_str()) {
+                        seen_ids.insert(id.to_string());
+                    }
+                }
+                count += fresh as u32;
+                on_page(page, &list);
+            }
+
+            let has_more = lenient_field_bool(root.get("has_more"));
+            let next = lenient_field_i64(root.get("cursor")).unwrap_or(cursor);
+            if !has_more || next == cursor || !visited_cursors.insert(next) {
+                break;
+            }
+            cursor = next;
+            page += 1;
+            if page > MAX_PAGES {
+                warning = Some(format!(
+                    "已翻到 {MAX_PAGES} 页并主动停止，结果可能不完整"
+                ));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(if self.safe_pace { 800 } else { 250 })).await;
         }
         Ok(FetchOutcome {
             count,
@@ -1398,7 +1755,11 @@ impl FetchCtx {
                     // 与串行路径同一套自适应节流：每个账号自己退让，
                     // 总吞吐随账号数线性增长，但单账号的节奏不变。
                     let elapsed = started.elapsed().as_secs_f64();
-                    let delay = (elapsed * 0.5).clamp(0.1, 1.0);
+                    let delay = if ctx.safe_pace {
+                        (elapsed * 1.2).clamp(0.6, 2.5)
+                    } else {
+                        (elapsed * 0.5).clamp(0.1, 1.0)
+                    };
                     tokio::time::sleep(Duration::from_secs_f64(delay)).await;
                 }
             }

@@ -32,6 +32,10 @@ pub const EV_PROFILE: &str = "auth:profile";
 pub const EV_ACCOUNTS: &str = "auth:accounts";
 /// 关注列表更新完成
 pub const EV_FOLLOWING: &str = "following:update";
+/// 关注列表更新实时进度
+pub const EV_FOLLOWING_PROGRESS: &str = "following:progress";
+/// 全部收藏夹成员映射完成（用于在「全部收藏」视图下按收藏夹本地筛选）
+pub const EV_COLLECT_FOLDERS: &str = "collect:folders";
 
 fn log(app: &AppHandle, level: &str, text: impl Into<String>) {
     let _ = app.emit(
@@ -45,6 +49,20 @@ fn log(app: &AppHandle, level: &str, text: impl Into<String>) {
 
 fn parse_mode(slug: &str) -> AppResult<FetchMode> {
     FetchMode::from_slug(slug).ok_or_else(|| AppError::msg(format!("未知模式: {slug}")))
+}
+
+/// 按唯一 `aweme_id` 计算真实作品数（图集多张图片只算 1 个作品）。
+fn count_unique_works(rows: &[TaskRow]) -> usize {
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    for r in rows {
+        let key = if r.aweme_id.is_empty() {
+            r.id.as_str()
+        } else {
+            r.aweme_id.as_str()
+        };
+        seen.insert(key);
+    }
+    seen.len()
 }
 
 // ---------------- 启动 / 设置 ----------------
@@ -95,23 +113,9 @@ pub async fn init_app(app: AppHandle, state: State<'_, AppState>) -> AppResult<I
         }
     }
 
-    // 逐个账号校验，不是只看当前那条：用户可能存了好几个账号，
-    // 侧栏的切换列表需要每一条的状态都是真的。
-    for a in state.accounts() {
-        let status = if a.cookie.is_empty() {
-            CookieStatus::Empty
-        } else {
-            state.douyin.check_cookie(&a.cookie).await
-        };
-        state.set_account_status(&a.id, status);
-        if status == CookieStatus::Ok && a.avatar_url.is_empty() {
-            if let Ok(p) = state.douyin.self_profile(&a.cookie).await {
-                let updated = Account::from_profile(&p, a.cookie.clone(), status);
-                let _ = state.upsert_existing_account(updated);
-            }
-        }
-    }
-
+    // 启动仅返回纯本地数据（settings.json + SQLite data.db + 已保存账号快照），
+    // 不在此处联网校验 Cookie：避免开 VPN 或网络卡顿时阻塞前端加载本地历史记录与关闭事件。
+    // 前端拿到本地快照后再在后台异步调用 `check_cookie` 校验并刷新过期头像。
     let cookie_status = state
         .active_account()
         .map(|a| a.status)
@@ -149,9 +153,11 @@ pub fn save_settings(
     settings: Settings,
 ) -> AppResult<()> {
     let mut s = settings;
+    // 历史用户列表写入 SQLite（不限条数），不再胀大 settings.json
+    state.replace_history_users(&s.users)?;
     // 账号列表与当前账号只由账号命令维护。前端拿到的账号视图里没有 cookie，
     // 回传的 Settings 也就不含 accounts 字段——直接落盘会把所有账号清空。
-    let cur = state.settings_snapshot();
+    let cur = state.raw_settings_snapshot();
     s.accounts = cur.accounts;
     s.active_account = cur.active_account;
     s.cookie = cur.cookie;
@@ -159,7 +165,8 @@ pub fn save_settings(
     s.unique_id = cur.unique_id;
     s.avatar_url = cur.avatar_url;
     s.sec_uid = cur.sec_uid;
-    // 关注列表同理：只由「更新列表」写入，前端回传的旧快照会把它冲掉
+    // 保留旧 settings.json 的 users/following 原快照，回退旧版 exe 也不报错
+    s.users = cur.users;
     s.following = cur.following;
     s.threads = s.threads.clamp(1, 8);
     let want_tray = s.close_to_tray;
@@ -324,17 +331,36 @@ pub async fn check_cookie(app: AppHandle, state: State<'_, AppState>) -> AppResu
     }
 
     for a in &all {
-        let status = if a.cookie.is_empty() {
-            CookieStatus::Empty
+        let (status, fresh_profile) = if a.cookie.is_empty() {
+            (CookieStatus::Empty, None)
         } else {
-            state.douyin.check_cookie(&a.cookie).await
+            state.douyin.check_cookie_profile(&a.cookie).await
         };
         state.set_account_status(&a.id, status);
-        // 有效但本地没头像 → 顺手补一次，手动贴 cookie 的用户也能看到头像
-        if status == CookieStatus::Ok && a.avatar_url.is_empty() {
-            if let Ok(p) = state.douyin.self_profile(&a.cookie).await {
-                let updated = Account::from_profile(&p, a.cookie.clone(), status);
-                let _ = state.upsert_existing_account(updated);
+        // 复用 check_cookie_profile 的最新资料刷新头像/昵称（解决签名过期破图）
+        if status == CookieStatus::Ok {
+            if let Some(p) = fresh_profile {
+                let changed = (!p.avatar_url.is_empty() && p.avatar_url != a.avatar_url)
+                    || (!p.nickname.is_empty() && p.nickname != a.nickname)
+                    || (!p.unique_id.is_empty() && p.unique_id != a.unique_id)
+                    || (!p.sec_uid.is_empty() && p.sec_uid != a.sec_uid);
+                if changed {
+                    let mut updated = a.clone();
+                    if !p.nickname.is_empty() {
+                        updated.nickname = p.nickname;
+                    }
+                    if !p.unique_id.is_empty() {
+                        updated.unique_id = p.unique_id;
+                    }
+                    if !p.avatar_url.is_empty() {
+                        updated.avatar_url = p.avatar_url;
+                    }
+                    if !p.sec_uid.is_empty() {
+                        updated.sec_uid = p.sec_uid;
+                    }
+                    updated.status = status;
+                    let _ = state.upsert_existing_account(updated);
+                }
             }
         }
     }
@@ -446,7 +472,9 @@ pub async fn lookup_profile(
     if id.is_empty() {
         return Err(AppError::msg("sec_user_id 为空"));
     }
-    state.douyin.profile_by_sec_uid(id, &cookie).await
+    let p = state.douyin.profile_by_sec_uid(id, &cookie).await?;
+    state.cache_user_profile(&p.sec_uid, &p.nickname, &p.avatar_url);
+    Ok(p)
 }
 
 // ---------------- 关注列表 ----------------
@@ -458,14 +486,49 @@ pub fn get_following(state: State<'_, AppState>) -> crate::models::FollowingGrou
     state.following_of(&account_id)
 }
 
-/// 抓取当前账号的关注列表并覆盖本地缓存。
+/// 停止正在进行的关注列表更新。
+#[tauri::command]
+pub fn stop_following(state: State<'_, AppState>) {
+    state.following_stop.store(true, Ordering::Relaxed);
+}
+
+/// 读取 SQLite 存储统计（供设置页「路径与数据」卡片展示）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageStats {
+    pub db_path: String,
+    pub db_bytes: u64,
+    pub history_count: usize,
+    pub checkpoint_count: usize,
+}
+
+#[tauri::command]
+pub fn get_storage_stats(state: State<'_, AppState>) -> StorageStats {
+    let (db_path, db_bytes, history_count, checkpoint_count) = state.storage_stats();
+    StorageStats {
+        db_path,
+        db_bytes,
+        history_count,
+        checkpoint_count,
+    }
+}
+
+/// 清理全部增量抓取断点（下次抓取将重新从头开始并重建断点）。
+#[tauri::command]
+pub fn clear_checkpoints(state: State<'_, AppState>) -> AppResult<usize> {
+    state.clear_checkpoints()
+}
+
+/// 抓取当前账号的关注列表并更新本地缓存。
 ///
-/// 只能取当前登录账号自己的：别人的关注列表接口恒返回隐私错误码 2096。
-/// 覆盖而不是合并——用户取消关注的人必须从列表里消失。
+/// - `incremental = true`（快速同步）：从第 1 页往后翻，遇到连续 2 页全为已知用户即停止，
+///   把新关注的人合并到列表顶部（新增几人约 1 秒完成）。
+/// - `incremental = false`（完整刷新）：全量重抓并覆盖本地缓存（会剔除已取关的人）。
 #[tauri::command]
 pub async fn refresh_following(
     app: AppHandle,
     state: State<'_, AppState>,
+    incremental: Option<bool>,
 ) -> AppResult<crate::models::FollowingGroup> {
     let Some(account) = state.active_account() else {
         return Err(AppError::msg("请先登录获取 Cookie"));
@@ -477,19 +540,62 @@ pub async fn refresh_following(
     let douyin = state.douyin.clone();
     let sec = account.sec_uid.clone();
     let cookie = account.cookie.clone();
-    let stop = state.fetch_flag(FetchMode::Post);
+    let prev_group = state.following_of(&account.id);
+    let fast_mode = incremental.unwrap_or(false) && !prev_group.users.is_empty();
+    let known_ids: Option<std::collections::HashSet<String>> = if fast_mode {
+        Some(prev_group.users.iter().map(|u| u.sec_uid.clone()).collect())
+    } else {
+        None
+    };
+
+    let stop = state.following_stop.clone();
     stop.store(false, Ordering::Relaxed);
     let stop_cb = stop.clone();
+    let app_prog = app.clone();
 
-    log(&app, "info", format!("开始更新关注列表：{}", account.display()));
+    log(
+        &app,
+        "info",
+        format!(
+            "开始{}关注列表：{}",
+            if fast_mode { "快速同步" } else { "完整刷新" },
+            account.display()
+        ),
+    );
     let outcome = douyin
-        .fetch_following(&sec, &cookie, move || stop_cb.load(Ordering::Relaxed))
+        .fetch_following_with_progress(
+            &sec,
+            &cookie,
+            known_ids.as_ref(),
+            move || stop_cb.load(Ordering::Relaxed),
+            move |loaded, total| {
+                let _ = app_prog.emit(
+                    EV_FOLLOWING_PROGRESS,
+                    serde_json::json!({ "loaded": loaded, "total": total }),
+                );
+            },
+        )
         .await?;
+
+    if outcome.stopped {
+        log(&app, "info", "已停止更新关注列表");
+        return Ok(prev_group);
+    }
 
     if let Some(w) = &outcome.warning {
         log(&app, "warn", format!("关注列表未抓全：{w}"));
     }
-    let users: Vec<UserEntry> = outcome
+
+    // 顺手批量缓存关注用户头像，供「已下载 → 用户列表」直接显示头像
+    let avatar_batch: Vec<(String, String, String)> = outcome
+        .users
+        .iter()
+        .filter(|u| !u.sec_uid.is_empty() && !u.avatar_url.is_empty())
+        .map(|u| (u.sec_uid.clone(), u.nickname.clone(), u.avatar_url.clone()))
+        .collect();
+    state.cache_user_profiles_batch(&avatar_batch);
+
+    let fetched_users: Vec<UserEntry> = outcome
         .users
         .into_iter()
         .map(|u| UserEntry {
@@ -497,6 +603,25 @@ pub async fn refresh_following(
             sec_uid: u.sec_uid,
         })
         .collect();
+
+    let users: Vec<UserEntry> = if fast_mode {
+        // 增量合并：新抓取的排最前并更新昵称，保留未扫到的旧缓存
+        let mut seen = std::collections::HashSet::new();
+        let mut merged = Vec::with_capacity(fetched_users.len() + prev_group.users.len());
+        for u in fetched_users {
+            if seen.insert(u.sec_uid.clone()) {
+                merged.push(u);
+            }
+        }
+        for u in prev_group.users {
+            if seen.insert(u.sec_uid.clone()) {
+                merged.push(u);
+            }
+        }
+        merged
+    } else {
+        fetched_users
+    };
 
     let group = crate::models::FollowingGroup {
         account_id: account.id.clone(),
@@ -509,7 +634,9 @@ pub async fn refresh_following(
 
     // 服务端报的总数可能包含隐私账号，实际取到的通常更少，这里把差异说清楚
     let shown = group.users.len();
-    let msg = if outcome.total > 0 && (outcome.total as usize) > shown {
+    let msg = if fast_mode {
+        format!("关注列表快速同步完成：当前共 {shown} 个")
+    } else if outcome.total > 0 && (outcome.total as usize) > shown {
         format!(
             "关注列表已更新：{shown} 个（服务端报 {total} 个，差额多为不可见账号）",
             total = outcome.total
@@ -520,6 +647,18 @@ pub async fn refresh_following(
     log(&app, "info", msg);
     let _ = app.emit(EV_FOLLOWING, group.clone());
     Ok(group)
+}
+
+/// 读取当前登录账号创建的收藏夹列表（如「111」「222」）。
+#[tauri::command]
+pub async fn list_collect_folders(state: State<'_, AppState>) -> AppResult<Vec<CollectFolder>> {
+    let Some(account) = state.active_account() else {
+        return Err(AppError::msg("请先登录获取 Cookie"));
+    };
+    if !account.usable() {
+        return Err(AppError::msg("当前账号的 Cookie 已失效，请重新登录"));
+    }
+    state.douyin.list_collect_folders(&account.cookie).await
 }
 
 /// 退出当前账号（从账号列表里删掉它）。
@@ -567,6 +706,15 @@ pub async fn logout(app: AppHandle, state: State<'_, AppState>) -> AppResult<()>
 pub struct FetchReq {
     pub url: String,
     pub mode: FetchMode,
+    /// 仅获取更新（增量追新，单账号串行；忽略置顶作品）
+    #[serde(default)]
+    pub only_updates: bool,
+    /// 收藏模式：指定收藏夹 ID（留空则抓取「全部收藏」）
+    #[serde(default)]
+    pub collects_id: String,
+    /// 收藏模式：指定收藏夹名称（用于给作品行打上所属收藏夹标签）
+    #[serde(default)]
+    pub collects_name: String,
 }
 
 #[derive(Serialize)]
@@ -622,6 +770,17 @@ pub async fn start_fetch(
     }
 
     let url = req.url.trim().to_string();
+    let only_updates = req.only_updates && req.mode != FetchMode::Single;
+    let collects_id = if req.mode == FetchMode::Collect {
+        req.collects_id.trim().to_string()
+    } else {
+        String::new()
+    };
+    let collects_name = if req.mode == FetchMode::Collect {
+        req.collects_name.trim().to_string()
+    } else {
+        String::new()
+    };
     state.reset_mode(req.mode);
     let mode = req.mode;
     let slug = mode.slug().to_string();
@@ -636,12 +795,15 @@ pub async fn start_fetch(
     let app2 = app.clone();
     let slug_job = slug.clone();
 
-    // 主页的游标是毫秒时间戳、与账号无关，多账号可以各领一段并行翻页。
-    // 点赞虽然游标同样可跳跃，但接口只对「本人 cookie + 本人 sec_user_id」返回数据，
-    // 多账号混着翻只会让非本人账号领到游标、拿到空页把游标链截断，所以内部会先收敛
-    // 到目标账号本人那一份再串行（见 fetch_all_multi），这里不宣称并行。
-    // 收藏接口的游标在 body 里、步进语义未验证，也走单账号串行。
-    if parallel > 1 && mode == FetchMode::Post {
+    if !collects_id.is_empty() {
+        log(
+            &app2,
+            "info",
+            format!("收藏夹抓取：{}", if collects_name.is_empty() { &collects_id } else { &collects_name }),
+        );
+    } else if only_updates {
+        log(&app2, "info", format!("{}：开启仅获取更新（单账号串行）", mode.label()));
+    } else if parallel > 1 && mode == FetchMode::Post {
         log(
             &app2,
             "info",
@@ -652,6 +814,9 @@ pub async fn start_fetch(
     tauri::async_runtime::spawn(async move {
         let owner_slot: Arc<std::sync::Mutex<crate::douyin::parser::Owner>> =
             Arc::new(std::sync::Mutex::new(crate::douyin::parser::Owner::default()));
+        // 记录本次抓取见到的最新非置顶发布时间与近期 aweme_id，用于更新 SQLite 断点
+        let cp_slot: Arc<std::sync::Mutex<(i64, Vec<String>)>> =
+            Arc::new(std::sync::Mutex::new((0, Vec::new())));
 
         let stop_cb = stop.clone();
         let app_cb = app2.clone();
@@ -677,18 +842,37 @@ pub async fn start_fetch(
         };
 
         let owner_for_page = owner_slot.clone();
+        let cp_for_page = cp_slot.clone();
+        let folder_tag = collects_name.clone();
         // 闭包会拿走一份 slug，收尾时还要再用一次
         let slug_page = slug_job.clone();
         let page_cb = move |page: u32, list: &[serde_json::Value]| {
+            if let Ok(mut cp) = cp_for_page.lock() {
+                for v in list {
+                    let (id, ct, is_top) = crate::douyin::parser::aweme_meta(v);
+                    if !is_top && ct > cp.0 {
+                        cp.0 = ct;
+                    }
+                    if !id.is_empty() && cp.1.len() < 300 {
+                        cp.1.push(id);
+                    }
+                }
+            }
             let owner = owner_for_page
                 .lock()
                 .map(|o| o.clone())
                 .unwrap_or_default();
             // 就地解析：回调返回后原始 JSON 就被释放，
             // 抓几千条作品时内存不再随页数线性增长。
-            let rows = crate::douyin::parser::parse_all(list, &owner);
+            let mut rows = crate::douyin::parser::parse_all(list, &owner);
+            if !folder_tag.is_empty() {
+                for r in &mut rows {
+                    r.folders = vec![folder_tag.clone()];
+                }
+            }
             let stats = crate::douyin::parser::stats_all(list);
             let added = rows.len() as u32;
+            let added_works = count_unique_works(&rows) as u32;
             let total = if let Some(st) = app_cb.try_state::<AppState>() {
                 st.with_mode(mode, |s| {
                     s.tasks.extend(rows.iter().cloned());
@@ -704,22 +888,66 @@ pub async fn start_fetch(
                     mode: slug_page.clone(),
                     page,
                     added,
+                    added_works,
                     total,
                     tasks: rows,
                 },
             );
         };
 
-        let result = douyin
-            .fetch_all_multi(
-                &url,
-                &cookies,
-                mode,
-                move || stop_cb.load(Ordering::Relaxed),
-                prof_cb,
-                page_cb,
-            )
-            .await;
+        let result = if !collects_id.is_empty() {
+            douyin
+                .fetch_collect_folder(
+                    &collects_id,
+                    &cookies[0],
+                    move || stop_cb.load(Ordering::Relaxed),
+                    prof_cb,
+                    page_cb,
+                )
+                .await
+        } else if only_updates {
+            let primary = &cookies[0];
+            // 提前解析目标 sec_uid，从 SQLite 读取该 (mode, sec_uid) 的上次断点
+            let target_sec = if url.is_empty() {
+                douyin.self_profile(primary).await.ok().map(|p| p.sec_uid)
+            } else {
+                crate::douyin::api::resolve_sec_user_id(&douyin.client, &url, primary).await
+            };
+            let boundary = target_sec.as_deref().and_then(|sec| {
+                let st = app2.state::<AppState>();
+                st.get_checkpoint(mode.slug(), sec).map(|cp| {
+                    crate::douyin::api::IncrementalBoundary {
+                        latest_create_time: cp.latest_create_time,
+                        recent_ids: cp.recent_ids.into_iter().collect(),
+                    }
+                })
+            });
+            if boundary.is_none() {
+                log(&app2, "info", "尚未记录上次抓取断点，本次将执行完整抓取并建立断点");
+            }
+            douyin
+                .fetch_all_with_boundary(
+                    &url,
+                    primary,
+                    mode,
+                    boundary.as_ref(),
+                    move || stop_cb.load(Ordering::Relaxed),
+                    prof_cb,
+                    page_cb,
+                )
+                .await
+        } else {
+            douyin
+                .fetch_all_multi(
+                    &url,
+                    &cookies,
+                    mode,
+                    move || stop_cb.load(Ordering::Relaxed),
+                    prof_cb,
+                    page_cb,
+                )
+                .await
+        };
 
         let st = app2.state::<AppState>();
         let stopped = stop.load(Ordering::Relaxed);
@@ -729,26 +957,101 @@ pub async fn start_fetch(
                 if let Some(w) = &outcome.warning {
                     log(&app2, "error", format!("{}未抓全：{w}", mode.label()));
                 }
-                let count = st.with_mode(mode, |s| {
+                // 更新增量抓取断点（仅在非停止、非单个收藏夹模式下写入）
+                if !stopped && collects_id.is_empty() && mode != FetchMode::Single {
+                    if let Ok(cp) = cp_slot.lock() {
+                        if cp.0 > 0 || !cp.1.is_empty() {
+                            st.update_checkpoint(mode.slug(), &profile.sec_uid, cp.0, &cp.1);
+                        }
+                    }
+                }
+                // 「全部收藏」抓取完成后，若收藏夹规模适中（<=20 个且总数 <=1000），
+                // 自动建立 aweme_id -> 收藏夹名[] 映射，使表格【收藏夹】表头倒三角可直接本地筛选。
+                if !stopped && mode == FetchMode::Collect && collects_id.is_empty() {
+                    if let Ok(folders) = douyin.list_collect_folders(&cookies[0]).await {
+                        let total_in_folders: i64 = folders.iter().map(|f| f.total.max(0)).sum();
+                        if !folders.is_empty() && folders.len() <= 20 && total_in_folders <= 1000 {
+                            let mut id_map: std::collections::HashMap<String, Vec<String>> =
+                                std::collections::HashMap::new();
+                            let ctx = crate::douyin::api::FetchCtx::new(
+                                douyin.client.clone(),
+                                douyin.sim.clone(),
+                                cookies[0].clone(),
+                            );
+                            for f in &folders {
+                                if stop.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let fname = f.name.clone();
+                                let _ = ctx
+                                    .fetch_collect_folder_videos(
+                                        &f.id,
+                                        || stop.load(Ordering::Relaxed),
+                                        |_, items| {
+                                            for it in items {
+                                                if let Some(id) =
+                                                    it.get("aweme_id").and_then(|v| v.as_str())
+                                                {
+                                                    let entry = id_map
+                                                        .entry(id.to_string())
+                                                        .or_default();
+                                                    if !entry.contains(&fname) {
+                                                        entry.push(fname.clone());
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    )
+                                    .await;
+                            }
+                            if !id_map.is_empty() {
+                                st.with_mode(mode, |s| {
+                                    for r in &mut s.tasks {
+                                        if let Some(fs) = id_map.get(&r.aweme_id) {
+                                            r.folders = fs.clone();
+                                        }
+                                    }
+                                });
+                                let _ = app2.emit(
+                                    EV_COLLECT_FOLDERS,
+                                    serde_json::json!({
+                                        "mode": slug_job,
+                                        "map": id_map,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                }
+                let (count, work_count) = st.with_mode(mode, |s| {
+                    let works = count_unique_works(&s.tasks);
                     s.summary = FetchSummary {
                         nickname: profile.nickname.clone(),
                         unique_id: profile.unique_id.clone(),
                         sec_uid: profile.sec_uid.clone(),
                         count: s.tasks.len(),
+                        work_count: works,
                         mode: slug_job.clone(),
                     };
                     s.fetching = false;
-                    s.summary.count
+                    (s.summary.count, works)
                 });
                 remember_user(&app2, &st, &profile, &url, mode);
                 if stopped {
                     log(&app2, "info", "抓取已停止");
-                } else {
+                } else if only_updates && work_count == 0 {
+                    log(&app2, "info", "已追平上次抓取位置，没有新增作品");
+                } else if count != work_count {
                     log(
                         &app2,
                         "info",
-                        format!("{}完成：{} 个文件", mode.label(), count),
+                        format!("获取到 {work_count} 个作品（{count} 个文件）"),
                     );
+                } else {
+                    log(&app2, "info", format!("获取到 {work_count} 个作品"));
+                }
+                if !profile.sec_uid.is_empty() && !profile.avatar_url.is_empty() {
+                    st.cache_user_profile(&profile.sec_uid, &profile.nickname, &profile.avatar_url);
                 }
                 let summary = st.summary_of(mode);
                 let _ = app2.emit(EV_FETCH_DONE, summary);
@@ -784,6 +1087,9 @@ pub struct BatchFetchReq {
     /// 再往历史记录里塞一份只会让两个列表重复。
     #[serde(default)]
     pub remember: Option<bool>,
+    /// 批量仅获取更新（逐个读取 SQLite 断点增量追新）
+    #[serde(default)]
+    pub only_updates: bool,
 }
 
 /// 批量抓取多个主页：串行执行，结果合并到同一页面。
@@ -812,6 +1118,7 @@ pub async fn batch_fetch(
     let mode = req.mode;
     let slug = mode.slug().to_string();
     let remember = req.remember.unwrap_or(true);
+    let only_updates = req.only_updates;
     state.reset_mode(mode);
     state.with_mode(mode, |st| st.fetching = true);
     state.fetch_flag(mode).store(false, Ordering::Relaxed);
@@ -845,55 +1152,97 @@ pub async fn batch_fetch(
                 Arc::new(std::sync::Mutex::new(crate::douyin::parser::Owner::default()));
             let owner_for_prof = owner_slot.clone();
             let owner_for_page = owner_slot.clone();
-            let result = douyin
-                .fetch_all(
-                    u,
-                    &cookie,
-                    mode,
-                    move || stop_cb.load(Ordering::Relaxed),
-                    move |p: &ProfileInfo| {
-                        if let Ok(mut o) = owner_for_prof.lock() {
-                            *o = crate::douyin::parser::Owner::from_profile(p);
+            let cp_slot: Arc<std::sync::Mutex<(i64, Vec<String>)>> =
+                Arc::new(std::sync::Mutex::new((0, Vec::new())));
+            let cp_for_page = cp_slot.clone();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let page_cb = move |page: u32, list: &[serde_json::Value]| {
+                if let Ok(mut cp) = cp_for_page.lock() {
+                    for v in list {
+                        let (id, ct, is_top) = crate::douyin::parser::aweme_meta(v);
+                        if !is_top && ct > cp.0 {
+                            cp.0 = ct;
                         }
+                        if !id.is_empty() && cp.1.len() < 300 {
+                            cp.1.push(id);
+                        }
+                    }
+                }
+                let owner = owner_for_page
+                    .lock()
+                    .map(|o| o.clone())
+                    .unwrap_or_default();
+                // 就地解析，原始 JSON 用完即弃
+                let rows = crate::douyin::parser::parse_all(list, &owner);
+                let stats = crate::douyin::parser::stats_all(list);
+                let mut fresh = Vec::with_capacity(rows.len());
+                for r in rows {
+                    if seen.insert(r.id.clone()) {
+                        fresh.push(r);
+                    }
+                }
+                let added = fresh.len() as u32;
+                let added_works = count_unique_works(&fresh) as u32;
+                let st = app_cb.state::<AppState>();
+                st.with_mode(mode, |s| {
+                    s.tasks.extend(fresh.iter().cloned());
+                    s.stats.extend(stats);
+                });
+                let _ = app_cb.emit(
+                    EV_FETCH_PAGE,
+                    FetchPageEvent {
+                        mode: slug_cb.clone(),
+                        page,
+                        added,
+                        added_works,
+                        total: 0,
+                        tasks: fresh,
                     },
-                    {
-                        // 批量抓取跨用户合并到同一页面，同样要防重复
-                        let mut seen: std::collections::HashSet<String> =
-                            std::collections::HashSet::new();
-                        move |page, list| {
-                            let owner = owner_for_page
-                                .lock()
-                                .map(|o| o.clone())
-                                .unwrap_or_default();
-                            // 就地解析，原始 JSON 用完即弃
-                            let rows = crate::douyin::parser::parse_all(list, &owner);
-                            let stats = crate::douyin::parser::stats_all(list);
-                            let mut fresh = Vec::with_capacity(rows.len());
-                            for r in rows {
-                                if seen.insert(r.id.clone()) {
-                                    fresh.push(r);
-                                }
+                );
+            };
+            let result = if only_updates {
+                let target_sec =
+                    crate::douyin::api::resolve_sec_user_id(&douyin.client, u, &cookie).await;
+                let boundary = target_sec.as_deref().and_then(|sec| {
+                    let st = app2.state::<AppState>();
+                    st.get_checkpoint(mode.slug(), sec).map(|cp| {
+                        crate::douyin::api::IncrementalBoundary {
+                            latest_create_time: cp.latest_create_time,
+                            recent_ids: cp.recent_ids.into_iter().collect(),
+                        }
+                    })
+                });
+                douyin
+                    .fetch_all_with_boundary(
+                        u,
+                        &cookie,
+                        mode,
+                        boundary.as_ref(),
+                        move || stop_cb.load(Ordering::Relaxed),
+                        move |p: &ProfileInfo| {
+                            if let Ok(mut o) = owner_for_prof.lock() {
+                                *o = crate::douyin::parser::Owner::from_profile(p);
                             }
-                            let added = fresh.len() as u32;
-                            let st = app_cb.state::<AppState>();
-                            st.with_mode(mode, |s| {
-                                s.tasks.extend(fresh.iter().cloned());
-                                s.stats.extend(stats);
-                            });
-                            let _ = app_cb.emit(
-                                EV_FETCH_PAGE,
-                                FetchPageEvent {
-                                    mode: slug_cb.clone(),
-                                    page,
-                                    added,
-                                    total: 0,
-                                    tasks: fresh,
-                                },
-                            );
-                        }
-                    },
-                )
-                .await;
+                        },
+                        page_cb,
+                    )
+                    .await
+            } else {
+                douyin
+                    .fetch_all(
+                        u,
+                        &cookie,
+                        mode,
+                        move || stop_cb.load(Ordering::Relaxed),
+                        move |p: &ProfileInfo| {
+                            if let Ok(mut o) = owner_for_prof.lock() {
+                                *o = crate::douyin::parser::Owner::from_profile(p);
+                            }
+                        },
+                        page_cb,
+                    )
+                    .await
+            };
 
             match result {
                 Ok((profile, outcome)) => {
@@ -903,6 +1252,20 @@ pub async fn batch_fetch(
                     total_count += outcome.count as usize;
                     ok_users += 1;
                     let st = app2.state::<AppState>();
+                    if !profile.sec_uid.is_empty() && !profile.avatar_url.is_empty() {
+                        st.cache_user_profile(
+                            &profile.sec_uid,
+                            &profile.nickname,
+                            &profile.avatar_url,
+                        );
+                    }
+                    if !stop.load(Ordering::Relaxed) {
+                        if let Ok(cp) = cp_slot.lock() {
+                            if cp.0 > 0 || !cp.1.is_empty() {
+                                st.update_checkpoint(mode.slug(), &profile.sec_uid, cp.0, &cp.1);
+                            }
+                        }
+                    }
                     st.with_mode(mode, |s| {
                         if s.summary.nickname.is_empty() {
                             s.summary.nickname = profile.nickname.clone();
@@ -925,15 +1288,18 @@ pub async fn batch_fetch(
         }
 
         let st = app2.state::<AppState>();
-        st.with_mode(mode, |s| {
+        let work_count = st.with_mode(mode, |s| {
+            let works = count_unique_works(&s.tasks);
             s.fetching = false;
-            s.summary.count = total_count;
+            s.summary.count = s.tasks.len();
+            s.summary.work_count = works;
+            works
         });
         log(
             &app2,
             "info",
             format!(
-                "批量获取完成：{ok_users}/{} 个用户成功，共 {total_count} 个文件",
+                "批量获取完成：{ok_users}/{} 个用户成功，共获取到 {work_count} 个作品",
                 urls.len()
             ),
         );
@@ -942,6 +1308,7 @@ pub async fn batch_fetch(
             serde_json::json!({
                 "mode": slug,
                 "count": total_count,
+                "workCount": work_count,
                 "nickname": "",
                 "uniqueId": "",
             }),
@@ -1048,6 +1415,7 @@ pub async fn start_download(
         use_mix_folder: settings.use_mix_folder,
         root,
         folder_suffix: mode.folder_suffix().to_string(),
+        live_photo_mode: settings.live_photo_mode.clone(),
     });
 
     let (todo, already) = crate::download::plan_downloads(&selected, &ctx);
@@ -1072,6 +1440,7 @@ pub async fn start_download(
             downloaded: 0,
             total: p.row.data_size,
             error: String::new(),
+            save_path: String::new(),
         });
     }
     for p in &already {
@@ -1086,6 +1455,7 @@ pub async fn start_download(
             downloaded: sz,
             total: sz,
             error: String::new(),
+            save_path: p.target.to_string_lossy().to_string(),
         });
     }
     state.with_mode(mode, |s| s.download_items = initial_items.clone());
@@ -1276,44 +1646,20 @@ pub fn query_busy(state: State<'_, AppState>) -> BusyState {
     }
 }
 
-/// 抓取成功后把该用户记进用户列表，下次可直接从抽屉点开。
+/// 抓取成功后把该用户记进历史用户表（SQLite，不设数量上限）。
 ///
 /// 规则：
 /// - 只记「有主页链接」的抓取（单作品模式抓到的是作者，链接指向作品页，跳过）
-/// - 按 sec_uid / url 去重，重复抓取不会堆积
-/// - 最多保留 50 条，超出丢弃最旧的，避免配置无限膨胀
+/// - 按 `sec_uid` 去重，重复抓取时若昵称变了就地更新
 fn remember_user(app: &AppHandle, state: &AppState, profile: &ProfileInfo, url: &str, mode: FetchMode) {
     if mode == FetchMode::Single || url.trim().is_empty() || profile.nickname.is_empty() {
         return;
     }
-    // 只以 sec_uid 作为身份：同一个人的短链、带 query 的主页链接都应去重到一条
     let sec = profile.sec_uid.clone();
     if sec.is_empty() {
         return;
     }
-    let mut s = state.settings_snapshot();
-
-    // 已存在则更新昵称而不是跳过：用户改名后，旧昵称会一直留在列表里，
-    // 而昵称是列表里唯一能区分用户的字段。
-    if let Some(existing) = s.users.iter_mut().find(|u| u.sec_uid == sec) {
-        if existing.username != profile.nickname {
-            existing.username = profile.nickname.clone();
-            if let Err(e) = state.save_settings(s) {
-                log(app, "warn", format!("更新用户昵称失败: {e}"));
-            }
-        }
-        return;
-    }
-
-    s.users.push(UserEntry {
-        username: profile.nickname.clone(),
-        sec_uid: sec,
-    });
-    if s.users.len() > 50 {
-        let drop_n = s.users.len() - 50;
-        s.users.drain(0..drop_n);
-    }
-    if let Err(e) = state.save_settings(s) {
+    if let Err(e) = state.upsert_history_user(&profile.nickname, &sec) {
         log(app, "warn", format!("保存用户列表失败: {e}"));
     }
 }
@@ -1622,6 +1968,20 @@ pub async fn list_downloaded(
         .await
         .map_err(|e| AppError::msg(format!("扫描已下载目录失败: {e}")))?;
 
+    // 从 SQLite 缓存 + 已登录账号回填用户头像与纯用户名（不显示抖音号）
+    let avatars = state.user_avatar_map();
+    let nicknames = state.user_nickname_map();
+    for a in &mut lib.authors {
+        if !a.sec_uid.is_empty() {
+            if let Some(url) = avatars.get(&a.sec_uid) {
+                a.avatar_url = url.clone();
+            }
+            if let Some(nick) = nicknames.get(&a.sec_uid) {
+                a.display_name = nick.clone();
+            }
+        }
+    }
+
     let client = state.download_client.clone();
     let proxy = state
         .preview_proxy
@@ -1630,6 +1990,60 @@ pub async fn list_downloaded(
     proxy.set_library_root(root);
     lib.thumb_base_url = proxy.thumb_base_url();
     Ok(lib)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshAvatarsResult {
+    pub avatars: std::collections::HashMap<String, String>,
+    pub updated: usize,
+    pub failed: usize,
+}
+
+/// 批量刷新指定用户的头像与昵称缓存（供「已下载 → 用户列表」右键/批量菜单使用）。
+#[tauri::command]
+pub async fn refresh_user_avatars(
+    state: State<'_, AppState>,
+    sec_uids: Vec<String>,
+) -> AppResult<RefreshAvatarsResult> {
+    let Some(cookie) = state.active_cookie() else {
+        return Err(AppError::msg("请先登录获取 Cookie"));
+    };
+    let mut seen = std::collections::HashSet::new();
+    let unique: Vec<String> = sec_uids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+        .collect();
+    if unique.is_empty() {
+        return Err(AppError::msg("所选用户没有可用的身份标记（.sec_uid_*）"));
+    }
+
+    let mut avatars = std::collections::HashMap::new();
+    let mut updated = 0usize;
+    let mut failed = 0usize;
+    for (i, sec) in unique.iter().enumerate() {
+        match state.douyin.profile_by_sec_uid(sec, &cookie).await {
+            Ok(p) => {
+                if !p.avatar_url.is_empty() {
+                    avatars.insert(sec.clone(), p.avatar_url.clone());
+                }
+                state.cache_user_profile(sec, &p.nickname, &p.avatar_url);
+                updated += 1;
+            }
+            Err(_) => {
+                failed += 1;
+            }
+        }
+        if i + 1 < unique.len() {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+    }
+    Ok(RefreshAvatarsResult {
+        avatars,
+        updated,
+        failed,
+    })
 }
 
 /// 为本地已下载文件生成本机流式预览代理 URL（严格校验路径在下载目录内）。
@@ -1928,6 +2342,9 @@ mod tests {
             url: String::new(),
             play_url: String::new(),
             preview_url: String::new(),
+            cover_url: String::new(),
+            live_photo_url: String::new(),
+            folders: Vec::new(),
             ext: ".jpg".into(),
             is_image: true,
             url_hash: "abcd1234".into(),

@@ -1,18 +1,20 @@
 <script setup lang="ts">
 // 用户抽屉：两个标签页。
 //
-//   历史记录 —— 手动添加 / 抓取过的作者，存在 settings.users 里，最多 50 条。
+//   历史记录 —— 手动添加 / 抓取过的作者，保存在本地 SQLite data.db 中（不设上限）。
 //   关注列表 —— 当前登录账号关注的人，由后端按账号缓存，可整体刷新。
 //
 // 两页共用同一张表格的交互（勾选、双击开主页、批量获取），差异集中在：
 //   - 历史记录有「添加用户」与「删除」，关注列表只有「更新列表」；
 //   - 从关注列表发起的批量获取不写回历史记录（remember: false）。
 
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { FetchMode, UserEntry } from '@/types/models'
 import { api } from '@/api/ipc'
+import { onFollowingProgress } from '@/api/events'
 import { extractLink } from '@/utils/link'
+import { matchesQuery } from '@/utils/pinyin'
 import { activeAccount, followingUsers, settings } from '@/stores/app'
 
 const props = defineProps<{
@@ -37,10 +39,25 @@ const list = ref<UserEntry[]>([])
 const checked = ref<UserEntry[]>([])
 const name = ref('')
 const linkInput = ref('')
+const historySearch = ref('')
+const followingSearch = ref('')
 const batchRunning = ref(false)
 const adding = ref(false)
 const refreshing = ref(false)
 const updating = ref(false)
+const followProgress = ref<{ loaded: number; total: number } | null>(null)
+let unlistenFollowProg: (() => void) | null = null
+
+onMounted(async () => {
+  unlistenFollowProg = await onFollowingProgress((p) => {
+    followProgress.value = p
+  })
+})
+
+onUnmounted(() => {
+  unlistenFollowProg?.()
+  unlistenFollowProg = null
+})
 
 watch(
   () => props.users,
@@ -61,8 +78,19 @@ watch(
   { immediate: true, deep: true },
 )
 
-/** 当前页显示的行 */
-const rows = computed(() => (tab.value === 'history' ? list.value : followingList.value))
+/** 当前页未筛选的全部行 */
+const baseRows = computed(() => (tab.value === 'history' ? list.value : followingList.value))
+const activeSearch = computed(() =>
+  (tab.value === 'history' ? historySearch.value : followingSearch.value).trim().toLowerCase(),
+)
+/** 当前页显示的行（支持按昵称、汉字拼音首字母或 secUid 搜索） */
+const rows = computed(() => {
+  const q = activeSearch.value
+  if (!q) return baseRows.value
+  return baseRows.value.filter(
+    (u) => matchesQuery(u.username, q) || u.secUid.toLowerCase().includes(q),
+  )
+})
 
 const canBatch = computed(
   () => checked.value.length > 0 && !props.fetching && !batchRunning.value,
@@ -172,38 +200,45 @@ function extractSecUid(url: string): string {
   return raw ? raw[1] : ''
 }
 
-async function removeUser(idx: number) {
-  const u = list.value[idx]
+async function removeUser(u: UserEntry) {
   try {
     await ElMessageBox.confirm(`确定删除「${u.username}」？`, '确认', { type: 'warning' })
-    list.value.splice(idx, 1)
-    commit()
+    const idx = list.value.findIndex((x) => x.secUid === u.secUid)
+    if (idx >= 0) {
+      list.value.splice(idx, 1)
+      commit()
+    }
   } catch {
     /* 取消 */
   }
 }
 
 /**
- * 更新关注列表：后端按当前登录账号抓一遍，整体覆盖本地缓存。
- *
- * 是「覆盖」不是「合并」——取消关注的人必须消失，
- * 所以不能用本地列表去补差集。
+ * 更新关注列表：
+ * - incremental = true（快速同步）：遇到连续 2 页全在本地缓存里即停，把新关注合并到顶部（新增几人约 1 秒）。
+ * - incremental = false（完整刷新）：全量重抓并覆盖本地缓存（剔除已取关的人）。
  */
-async function updateFollowing() {
+async function updateFollowing(incremental = true) {
   if (!activeAccount.value) {
     ElMessage.warning('请先登录抖音账号')
     return
   }
   updating.value = true
+  followProgress.value = { loaded: 0, total: -1 }
   try {
-    const g = await api.refreshFollowing()
+    const useFast = incremental && followingList.value.length > 0
+    const g = await api.refreshFollowing(useFast)
     followingList.value = g.users.map((u) => ({ ...u }))
     checked.value = []
-    // 关注列表缓存存在 settings 里，重新拉一次让 store 与后端一致
+    // 关注列表缓存存在 SQLite 里，重新拉一次让 store 与后端一致
     const s = await api.getSettings().catch(() => null)
     if (s) settings.value = s
     if (g.users.length) {
-      ElMessage.success(`关注列表已更新：${g.users.length} 个`)
+      ElMessage.success(
+        useFast
+          ? `关注列表已快速同步：共 ${g.users.length} 个`
+          : `关注列表已完整刷新：${g.users.length} 个`,
+      )
     } else {
       ElMessage.info('该账号没有关注任何人，或列表不公开')
     }
@@ -211,7 +246,13 @@ async function updateFollowing() {
     ElMessage.error((e as Error).message)
   } finally {
     updating.value = false
+    followProgress.value = null
   }
+}
+
+async function stopUpdateFollowing() {
+  await api.stopFollowing().catch(() => {})
+  ElMessage.info('已请求停止更新关注列表')
 }
 
 /** 批量获取：交给后端串行抓取，结果合并到当前页面 */
@@ -276,6 +317,34 @@ defineExpose({ fetchOne })
       <span class="text-muted">
         {{ activeAccount ? `${activeAccount.nickname || '当前账号'} 关注的人` : '未登录' }}
       </span>
+      <span v-if="updating && followProgress" class="follow-prog mono">
+        已获取 {{ followProgress.loaded }}<template v-if="followProgress.total > 0"> / {{ followProgress.total }}</template> 人
+      </span>
+    </div>
+
+    <div class="search-row">
+      <el-input
+        v-if="tab === 'history'"
+        v-model="historySearch"
+        placeholder="搜索历史用户昵称 / secUid"
+        clearable
+        size="small"
+      >
+        <template #prefix>
+          <el-icon><Search /></el-icon>
+        </template>
+      </el-input>
+      <el-input
+        v-else
+        v-model="followingSearch"
+        placeholder="搜索关注用户昵称 / secUid"
+        clearable
+        size="small"
+      >
+        <template #prefix>
+          <el-icon><Search /></el-icon>
+        </template>
+      </el-input>
     </div>
 
     <el-table
@@ -283,14 +352,14 @@ defineExpose({ fetchOne })
       class="user-table"
       :data="rows"
       border
-      height="calc(100vh - 280px)"
+      height="calc(100vh - 320px)"
       @selection-change="(v: UserEntry[]) => (checked = v)"
       @row-dblclick="openHome"
     >
       <el-table-column type="selection" width="46" />
       <el-table-column prop="username" label="用户名" min-width="180" show-overflow-tooltip />
       <el-table-column label="操作" width="112" align="center">
-        <template #default="{ row, $index }">
+        <template #default="{ row }">
           <el-button link type="primary" :disabled="fetching" @click="fetchOne(row)">
             获取
           </el-button>
@@ -298,7 +367,7 @@ defineExpose({ fetchOne })
             v-if="tab === 'history'"
             link
             type="danger"
-            @click="removeUser($index)"
+            @click="removeUser(row)"
           >
             删除
           </el-button>
@@ -309,14 +378,20 @@ defineExpose({ fetchOne })
     <el-empty
       v-else
       :description="
-        tab === 'history' ? '还没有保存的用户' : '还没有关注列表，点下方「更新列表」获取'
+        activeSearch
+          ? '没有匹配的用户'
+          : tab === 'history'
+            ? '还没有保存的用户'
+            : '还没有关注列表，点下方「更新列表」获取'
       "
       :image-size="80"
     />
 
     <template #footer>
       <div class="footer">
-        <span class="text-muted">共 {{ rows.length }} 个</span>
+        <span class="text-muted">
+          {{ activeSearch ? `筛选 ${rows.length} / 共 ${baseRows.length} 个` : `共 ${rows.length} 个` }}
+        </span>
         <div class="spacer" />
         <el-button
           v-if="tab === 'history'"
@@ -326,14 +401,31 @@ defineExpose({ fetchOne })
         >
           刷新昵称
         </el-button>
-        <el-button
-          v-else
-          :disabled="updating || fetching"
-          :loading="updating"
-          @click="updateFollowing"
-        >
-          更新列表
-        </el-button>
+        <template v-else>
+          <el-button
+            v-if="updating"
+            type="danger"
+            plain
+            @click="stopUpdateFollowing"
+          >
+            停止
+          </el-button>
+          <template v-else>
+            <el-button
+              v-if="followingList.length > 0"
+              :disabled="fetching"
+              @click="updateFollowing(false)"
+            >
+              完整刷新
+            </el-button>
+            <el-button
+              :disabled="fetching"
+              @click="updateFollowing(true)"
+            >
+              {{ followingList.length > 0 ? '快速同步' : '更新列表' }}
+            </el-button>
+          </template>
+        </template>
         <el-button :disabled="!canBatch" type="primary" @click="batchFetch">
           批量获取{{ checked.length ? ` (${checked.length})` : '' }}
         </el-button>
@@ -399,8 +491,21 @@ defineExpose({ fetchOne })
 }
 
 .hint-row {
-  margin-bottom: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
   line-height: 26px;
+}
+
+.follow-prog {
+  font-size: 12px;
+  color: #409eff;
+}
+
+.search-row {
+  margin-bottom: 10px;
 }
 
 .footer {

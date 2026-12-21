@@ -16,6 +16,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 pub mod library;
+pub mod live_photo;
 pub mod marker;
 pub mod reuse;
 pub mod single;
@@ -42,6 +43,8 @@ pub struct DownloadCtx {
     pub root: PathBuf,
     /// 点赞/收藏后缀，用于目录名
     pub folder_suffix: String,
+    /// 实况图保存方式："mp4" | "motion_photo"（纯 Rust 合成通用动态照片 JPG）
+    pub live_photo_mode: String,
 }
 
 impl DownloadCtx {
@@ -87,9 +90,17 @@ impl DownloadCtx {
         } else {
             None
         };
+        let eff_ext = if row.kind == "live"
+            && self.live_photo_mode == "motion_photo"
+            && !row.live_photo_url.is_empty()
+        {
+            ".jpg"
+        } else {
+            row.ext.as_str()
+        };
         build_expected_filename_with_tag(
             &row.desc,
-            &row.ext,
+            eff_ext,
             row.is_image,
             mix,
             &row.date,
@@ -378,8 +389,9 @@ async fn download_task(
     let label = row.desc.clone();
     let user_dir = task.user_dir;
     let want = task.target;
+    let want_str = want.to_string_lossy().to_string();
 
-    let report = |status: &str, downloaded: u64, total: u64, error: String| {
+    let report = |status: &str, downloaded: u64, total: u64, error: String, save_path: String| {
         hub.update(DownloadItemProgress {
             id: row.id.clone(),
             desc: row.desc.clone(),
@@ -388,11 +400,12 @@ async fn download_task(
             downloaded,
             total,
             error,
+            save_path,
         });
     };
 
     if cancel.is_cancelled() {
-        report("stopped", 0, row.data_size, String::new());
+        report("stopped", 0, row.data_size, String::new(), String::new());
         return TaskOutcome {
             ok: false,
             desc: label,
@@ -404,7 +417,7 @@ async fn download_task(
     // ---- 第一步：目标路径已存在（且大小吻合）→ 跳过 ----
     if matches_existing_file(&want, row.data_size) {
         let sz = std::fs::metadata(&want).map(|m| m.len()).unwrap_or(row.data_size);
-        report("skipped", sz, sz, String::new());
+        report("skipped", sz, sz, String::new(), want_str.clone());
         return TaskOutcome {
             ok: true,
             desc: label,
@@ -413,7 +426,7 @@ async fn download_task(
         };
     }
 
-    report("downloading", 0, row.data_size, String::new());
+    report("downloading", 0, row.data_size, String::new(), String::new());
 
     // ---- 第二步：大小预检。同目录下大小相同 → 视为同一作品 ----
     // 优先使用服务端 JSON 已给的 `data_size`（零网络请求）；
@@ -429,7 +442,7 @@ async fn download_task(
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    report("stopped", 0, 0, String::new());
+                    report("stopped", 0, 0, String::new(), String::new());
                     return TaskOutcome {
                         ok: false,
                         desc: label,
@@ -459,7 +472,7 @@ async fn download_task(
                         .lock()
                         .expect("reuse poisoned")
                         .rekey(&row.desc, &want);
-                    report("reused", size, size, String::new());
+                    report("reused", size, size, String::new(), want_str.clone());
                     return TaskOutcome {
                         ok: true,
                         desc: label,
@@ -479,7 +492,7 @@ async fn download_task(
     let folder = want.parent().map(|p| p.to_path_buf()).unwrap_or(user_dir.clone());
     if let Err(e) = ensure_dir(&folder).await {
         let msg = format!("创建目录失败: {e}");
-        report("failed", 0, row.data_size, msg.clone());
+        report("failed", 0, row.data_size, msg.clone(), String::new());
         return TaskOutcome {
             ok: false,
             desc: label,
@@ -519,7 +532,20 @@ async fn download_task(
                 lt.load(Ordering::Relaxed)
             },
             error: String::new(),
+            save_path: String::new(),
         });
+    };
+
+    let want_motion_photo = row.kind == "live"
+        && ctx.live_photo_mode == "motion_photo"
+        && !row.live_photo_url.is_empty();
+    let want_both = row.kind == "live"
+        && ctx.live_photo_mode == "both"
+        && !row.live_photo_url.is_empty();
+    let video_target = if want_motion_photo {
+        want.with_extension("mp4")
+    } else {
+        want.clone()
     };
 
     let opts = DownloadOpts {
@@ -530,7 +556,7 @@ async fn download_task(
         url_hash: &row.url_hash,
         referer: &ctx.referer,
         cookie: &ctx.cookie,
-        exact_path: Some(&want),
+        exact_path: Some(&video_target),
         expected_size: (row.data_size > 0).then_some(row.data_size),
         cancel: Some(&cancel),
         on_progress: Some(&on_progress),
@@ -540,13 +566,52 @@ async fn download_task(
     let should_stop = move || cancel_cb.is_cancelled();
 
     match download_with_retry(&ctx.client, &opts, &[], 3, &should_stop).await {
-        Ok(Some(downloaded)) => {
+        Ok(Some(mut downloaded)) => {
+            // 若用户开启「实况合成通用动态图」或「同时保存 JPG + MP4」，拉取静态封面图
+            if want_motion_photo || want_both {
+                let jpg_res = ctx
+                    .client
+                    .get(&row.live_photo_url)
+                    .header("Referer", &ctx.referer)
+                    .send()
+                    .await;
+                if let Ok(resp) = jpg_res {
+                    if resp.status().is_success() {
+                        if let Ok(jpg_bytes) = resp.bytes().await {
+                            if want_both {
+                                let jpg_path = want.with_extension("jpg");
+                                if !jpg_path.exists() {
+                                    let tmp = want.with_extension("jpg.tmp");
+                                    if tokio::fs::write(&tmp, &jpg_bytes).await.is_ok() {
+                                        let _ = tokio::fs::rename(&tmp, &jpg_path).await;
+                                    }
+                                }
+                            } else if let Ok(mp4_bytes) = tokio::fs::read(&downloaded).await {
+                                if let Ok(combined) =
+                                    live_photo::synthesize_motion_photo(&jpg_bytes, &mp4_bytes)
+                                {
+                                    let tmp = want.with_extension("jpg.tmp");
+                                    if tokio::fs::write(&tmp, &combined).await.is_ok()
+                                        && tokio::fs::rename(&tmp, &want).await.is_ok()
+                                    {
+                                        let _ = tokio::fs::remove_file(&downloaded).await;
+                                        downloaded = want.clone();
+                                    } else {
+                                        let _ = tokio::fs::remove_file(&tmp).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let size = std::fs::metadata(&downloaded).map(|m| m.len()).unwrap_or(0);
             reuse_index
                 .lock()
                 .expect("reuse poisoned")
                 .register(&row.desc, &downloaded, size, &user_dir);
-            report("done", size, size, String::new());
+            let final_path = downloaded.to_string_lossy().to_string();
+            report("done", size, size, String::new(), final_path);
             TaskOutcome {
                 ok: true,
                 desc: label,
@@ -560,6 +625,7 @@ async fn download_task(
                 "stopped",
                 last_bytes.load(Ordering::Relaxed),
                 last_total.load(Ordering::Relaxed),
+                String::new(),
                 String::new(),
             );
             TaskOutcome {
@@ -576,6 +642,7 @@ async fn download_task(
                 last_bytes.load(Ordering::Relaxed),
                 last_total.load(Ordering::Relaxed),
                 msg.clone(),
+                String::new(),
             );
             TaskOutcome {
                 ok: false,
@@ -771,6 +838,7 @@ where
                 downloaded: 0,
                 total: task.row.data_size,
                 error: String::new(),
+                save_path: String::new(),
             });
             break;
         }
@@ -786,6 +854,7 @@ where
                     downloaded: 0,
                     total: task.row.data_size,
                     error: String::new(),
+                    save_path: String::new(),
                 });
                 break;
             }
@@ -805,6 +874,7 @@ where
                 downloaded: 0,
                 total: task.row.data_size,
                 error: String::new(),
+                save_path: String::new(),
             });
             break;
         }
@@ -838,6 +908,7 @@ where
             downloaded: 0,
             total: task.row.data_size,
             error: String::new(),
+            save_path: String::new(),
         });
     }
 

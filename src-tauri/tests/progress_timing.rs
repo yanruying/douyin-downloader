@@ -70,6 +70,9 @@ date: "2025-01-01".into(),
         url,
         play_url: String::new(),
         preview_url: String::new(),
+        cover_url: String::new(),
+        live_photo_url: String::new(),
+        folders: Vec::new(),
         ext: ".mp4".into(),
         is_image: false,
         url_hash: format!("h{i}"),
@@ -97,6 +100,7 @@ async fn progress_is_emitted_incrementally_not_all_at_end() {
         use_mix_folder: false,
         root: base.clone(),
         folder_suffix: String::new(),
+        live_photo_mode: "mp4".into(),
     });
 
     let events: Arc<Mutex<Vec<(u32, u32, Instant)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -180,6 +184,7 @@ async fn progress_events_are_throttled() {
         use_mix_folder: false,
         root: base.clone(),
         folder_suffix: String::new(),
+        live_photo_mode: "mp4".into(),
     });
 
     let count = Arc::new(AtomicU32::new(0));
@@ -220,6 +225,7 @@ async fn stop_marks_summary_as_stopped() {
         use_mix_folder: false,
         root: base.clone(),
         folder_suffix: String::new(),
+        live_photo_mode: "mp4".into(),
     });
 
     let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));

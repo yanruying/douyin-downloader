@@ -281,6 +281,9 @@ date: "2025-01-01".into(),
         url,
         play_url: String::new(),
         preview_url: String::new(),
+        cover_url: String::new(),
+        live_photo_url: String::new(),
+        folders: Vec::new(),
         ext: ".mp4".into(),
         is_image: false,
         url_hash: format!("h{n}"),
@@ -307,6 +310,7 @@ async fn queue_runs_all_and_throttles_progress() {
         use_mix_folder: false,
         root: base.clone(),
         folder_suffix: String::new(),
+        live_photo_mode: "mp4".into(),
     });
 
     let events = Arc::new(std::sync::Mutex::new(Vec::<(u32, u32)>::new()));
@@ -398,6 +402,7 @@ async fn queue_respects_stop() {
         use_mix_folder: false,
         root: base.clone(),
         folder_suffix: String::new(),
+        live_photo_mode: "mp4".into(),
     });
 
     let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -447,6 +452,7 @@ async fn queue_skips_existing_files() {
         use_mix_folder: false,
         root: base.clone(),
         folder_suffix: String::new(),
+        live_photo_mode: "mp4".into(),
     });
 
     let (todo, already) = douyin_downloader_lib::download::plan_targets(&rows, &ctx);
@@ -603,6 +609,7 @@ async fn same_desc_works_in_same_batch_do_not_overwrite() {
         use_mix_folder: false,
         root: base.clone(),
         folder_suffix: String::new(),
+        live_photo_mode: "mp4".into(),
     });
 
     let mut r1 = task(1, format!("http://{addr}/a.mp4"));
@@ -667,6 +674,7 @@ async fn same_desc_cross_batch_preserves_old_and_downloads_new() {
         use_mix_folder: false,
         root: base.clone(),
         folder_suffix: String::new(),
+        live_photo_mode: "mp4".into(),
     });
 
     let mut r_a = task(1, format!("http://{addr}/a.mp4"));
@@ -724,6 +732,7 @@ fn renamed_author_reuses_old_dir_respecting_mode_suffix() {
         use_mix_folder: false,
         root: base.clone(),
         folder_suffix: String::new(),
+        live_photo_mode: "mp4".into(),
     };
     let ctx_like = DownloadCtx {
         client: reqwest::Client::new(),
@@ -734,6 +743,7 @@ fn renamed_author_reuses_old_dir_respecting_mode_suffix() {
         use_mix_folder: false,
         root: base.clone(),
         folder_suffix: "-like".into(),
+        live_photo_mode: "mp4".into(),
     };
 
     assert_eq!(ctx_post.user_dir(&row), old_post, "主页模式应复用旧主页目录而非 -like");
@@ -780,6 +790,7 @@ async fn stop_cancels_immediately_even_when_all_slots_stalled() {
         use_mix_folder: false,
         root: base,
         folder_suffix: String::new(),
+        live_photo_mode: "mp4".into(),
     });
 
     let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));

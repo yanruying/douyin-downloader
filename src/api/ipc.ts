@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core'
 import type {
   AccountView,
   AppError,
+  CollectFolder,
   ProfileInfo,
   BusyState,
   CookieState,
@@ -15,8 +16,10 @@ import type {
   InitPayload,
   LoginResult,
   ModeState,
+  RefreshAvatarsResult,
   Settings,
   StartAck,
+  StorageStats,
   TaskRow,
 } from '@/types/models'
 
@@ -57,13 +60,34 @@ export const api = {
 
   /** 读当前账号缓存的关注列表 */
   getFollowing: () => call<FollowingGroup>('get_following'),
-  /** 抓当前账号自己的关注列表并覆盖本地缓存 */
-  refreshFollowing: () => call<FollowingGroup>('refresh_following'),
+  /** 抓当前账号自己的关注列表（默认完整刷新；incremental=true 时快速增量同步） */
+  refreshFollowing: (incremental = false) =>
+    call<FollowingGroup>('refresh_following', { incremental }),
+  /** 停止正在进行的关注列表更新 */
+  stopFollowing: () => call<void>('stop_following'),
+  /** 读取 SQLite 存储统计 */
+  getStorageStats: () => call<StorageStats>('get_storage_stats'),
+  /** 清理全部增量抓取断点 */
+  clearCheckpoints: () => call<number>('clear_checkpoints'),
+  /** 读取当前登录账号创建的收藏夹列表 */
+  listCollectFolders: () => call<CollectFolder[]>('list_collect_folders'),
 
-  startFetch: (url: string, mode: FetchMode) =>
-    call<StartAck>('start_fetch', { req: { url, mode } }),
-  batchFetch: (urls: string[], mode: FetchMode, remember = true) =>
-    call<StartAck>('batch_fetch', { req: { urls, mode, remember } }),
+  startFetch: (
+    url: string,
+    mode: FetchMode,
+    opts?: { onlyUpdates?: boolean; collectsId?: string; collectsName?: string },
+  ) =>
+    call<StartAck>('start_fetch', {
+      req: {
+        url,
+        mode,
+        onlyUpdates: !!opts?.onlyUpdates,
+        collectsId: opts?.collectsId ?? '',
+        collectsName: opts?.collectsName ?? '',
+      },
+    }),
+  batchFetch: (urls: string[], mode: FetchMode, remember = true, onlyUpdates = false) =>
+    call<StartAck>('batch_fetch', { req: { urls, mode, remember, onlyUpdates } }),
   stopFetch: (mode: FetchMode) => call<void>('stop_fetch', { mode }),
 
   startDownload: (mode: FetchMode, ids: string[]) =>
@@ -92,6 +116,9 @@ export const api = {
   previewMediaUrl: (url: string) => call<string>('preview_media_url', { url }),
   /** 扫描下载目录内的全部已下载作品 */
   listDownloaded: () => call<DownloadedLibrary>('list_downloaded'),
+  /** 批量刷新用户头像与昵称缓存 */
+  refreshUserAvatars: (secUids: string[]) =>
+    call<RefreshAvatarsResult>('refresh_user_avatars', { secUids }),
   /** 为本地已下载文件生成本机流式预览 URL */
   previewLocalFile: (path: string) => call<string>('preview_local_file', { path }),
   /** 安全删除下载目录内选中的本地文件 */
